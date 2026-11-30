@@ -1,9 +1,9 @@
 {
   "_notes": [
     "FAKE DEMO WORDING. Spanish text is illustrative; a native speaker on the bank's side owns the wording (handover, Prompt catalog).",
-    "Voice IDs are the handover's defaults: Mark (en-US) and Cristina Campos (es-US). Audition pending: confirm both by listening in the Twilio Console and a test ConversationRelay call before the demo.",
+    "Voice IDs are the handover's defaults: Mark (en-US) and Cristina Campos (es-US). Audition pending: confirm both by listening in the Twilio Console and a test Conversation Relay call before the demo.",
     "say.voice uses Twilio's 'ElevenLabs.<voiceId>' naming for <Say>: to confirm against Twilio's TTS voice list.",
-    "ConversationRelay voices use ElevenLabs v4 Turbo (suffix -v4_turbo). <Say> can't select a model (Flash 2.0 for English, Flash 2.5 otherwise), so scripted prompts and the AI use the same speaker on different models. v4 accepts no speed other than 1.0 and no SSML breaks; no custom voice settings are set.",
+    "Conversation Relay voices use ElevenLabs v4 Turbo (suffix -v4_turbo). <Say> can't select a model (Flash 2.0 for English, Flash 2.5 otherwise), so scripted prompts and the AI use the same speaker on different models. v4 accepts no speed other than 1.0 and no SSML breaks; no custom voice settings are set.",
     "es-US speech recognition: Deepgram doesn't list es-US, so transcriptionLanguage is 'es' (try 'es-419' or plain 'es-US' in a test call). Gather speechModel values are to confirm.",
     "command.* entries: text is a '|'-separated list of phrases, each matched against the whole normalized utterance.",
     "agent.system.<model> is the per-model, per-language agent system prompt: <model> is the series key of the model ID (haiku-5-5, haiku-4-5, sonnet-5-5; owlbank.failover.settings.series_key), so us. and global. profiles share one. One entry per language. These texts have no placeholders, so they are the same for every caller and cached across calls; the caller's data is in agent.caller_context, after them. Each text is validated for its model by scripts/prompt_suite.py; the records are in data/prompt_validation.json, and the seed and preflight refuse a text without a current one.",

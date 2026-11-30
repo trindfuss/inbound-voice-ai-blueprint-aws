@@ -70,9 +70,9 @@ Solution architects, engineers and reviewers. It explains the concepts; the repo
 The solution has two halves that the caller moves between during a call:
 
 - **The front door** is a Lambda behind API Gateway that answers Twilio's voice webhooks with TwiML (Twilio's XML call instructions). It runs everything scripted: the greeting and language menu, verification, step-up, balance read-outs, payment confirmation and the transfer to a person.
-- **The bridge** is a container that holds the ConversationRelay WebSocket while the caller talks to the AI. It runs the agent loop (Strands, calling Claude on Bedrock), executes customer-data tools, plays latency-masking phrases and watches for silence.
+- **The bridge** is a container that holds the Conversation Relay WebSocket while the caller talks to the AI. It runs the agent loop (Strands, calling Claude on Bedrock), executes customer-data tools, plays latency-masking phrases and watches for silence.
 
-When the AI needs something scripted, the bridge ends the ConversationRelay session with a hand-off. Twilio calls the front door, which runs the step and connects the caller back to the AI, carrying the result with it. A call can make this trip several times.
+When the AI needs something scripted, the bridge ends the Conversation Relay session with a hand-off. Twilio calls the front door, which runs the step and connects the caller back to the AI, carrying the result with it. A call can make this trip several times.
 
 ![Architecture: Twilio, the front door and the bridge, and the AWS services they use](diagrams/solution-guide-architecture.svg)
 
@@ -83,10 +83,10 @@ The two highlighted boxes are the two halves of every call: the front door for s
 | Layer | Component | What it does |
 | --- | --- | --- |
 | Twilio | Programmable Voice | The phone number; signed webhooks to the front door; `<Gather>` for scripted questions |
-| Twilio | ConversationRelay | Speech to text (Deepgram) and text to speech (ElevenLabs) for the AI conversation, over one WebSocket per AI segment |
-| Twilio | Twilio Agent Connect (TAC) | The SDK in the bridge that speaks ConversationRelay and Orchestrator and gives access to Memory |
+| Twilio | Conversation Relay | Speech to text (Deepgram) and text to speech (ElevenLabs) for the AI conversation, over one WebSocket per AI segment |
+| Twilio | Twilio Agent Connect (TAC) | The SDK in the bridge that speaks Conversation Relay and Orchestrator and gives access to Memory |
 | Twilio | Conversation Orchestrator | Records the call as one conversation, linked to the customer's Memory profile |
-| Twilio | Conversation Memory | The customer's profile and what earlier conversations left, recalled after verification (distinct from AgentCore Memory, section 11) |
+| Twilio | Conversational Memory | The customer's profile and what earlier conversations left, recalled after verification (distinct from AgentCore Memory, section 11) |
 | Twilio | Verify | The one-time code by SMS, sent only to a number on file for the verified customer: the calling number, or a number the caller keyed in |
 | Twilio | TaskRouter and Flex (optional) | With Flex: queues (Support EN, Support ES, Fraud, Disputes), routing, and the agent desktop with the screen-pop plugin |
 | AWS edge | API Gateway REST and WAF | Front door for every Twilio webhook: Basic-auth challenge, signature check, throttling |
@@ -128,18 +128,18 @@ This walk-through follows one caller who checks recent transactions and then pay
 2. **Greeting and language.** The front door says "Welcome to OwlBank. This call may be recorded and transcribed for quality and training", then "Para español, oprima dos" in a Spanish voice. The opening greeting carries the recording and transcription notice, and the personalized greeting identifies the assistant as a virtual agent (wording is the deploying bank's to review; section 22). The menu is keypad only. A caller who presses 2 continues in Spanish (es-US); everyone else in English (en-US).
 3. **Caller ID check.** The front door looks up the calling number among customers and reads Twilio's STIR/SHAKEN result (`StirVerstat`). A trusted match counts as one verification factor; an untrusted one doesn't. If the number matches no customer, or is withheld, the front door asks for the account's phone number instead (see "Caller ID is a factor only when it can be trusted").
 4. **Verification.** The front door asks for the factors the first level needs (ZIP code with a trusted caller ID). The caller can type or say them. The auth service checks them and issues a **call-bound token** at level 1. The front door seals the token with KMS into call state.
-5. **Connect to the AI.** The front door returns TwiML that connects ConversationRelay to the bridge, with a one-time nonce (a value that works once, so a replayed connection request is rejected). The bridge checks the Twilio signature and uses up the nonce, then greets the caller by first name.
+5. **Connect to the AI.** The front door returns TwiML that connects Conversation Relay to the bridge, with a one-time nonce (a value that works once, so a replayed connection request is rejected). The bridge checks the Twilio signature and uses up the nonce, then greets the caller by first name.
 6. **An AI turn with an inline tool.** The caller asks about recent savings activity. The agent calls `list_recent_transactions`, an **inline tool**: one the bridge runs itself (section 6). The bridge pauses the loop, unseals the token, invokes `bank_tools` directly, and returns the result to the model. If nothing has been said after 1 second, the caller hears a short scripted **masking phrase** (section 10) such as "One moment. Getting your recent savings transactions."
 7. **A money move needs more.** The caller asks to pay $25 toward a credit card. `make_payment` needs level 3, and is confirmed by the bank's words. The bridge sees the level is too low and starts the step-up at once, without asking the model again (the **step-up shortcut**, section 4).
-8. **Step-up in the front door.** The ConversationRelay session ends with a hand-off. The front door asks for the SSN last four, says "Got it" while the one-time code is texted in the background, and checks the code. The token is upgraded to level 3.
+8. **Step-up in the front door.** The Conversation Relay session ends with a hand-off. The front door asks for the SSN last four, says "Got it" while the one-time code is texted in the background, and checks the code. The token is upgraded to level 3.
 9. **Read-back and confirmation.** The front door reads the payment back from a catalog template (amount, card name and account) and asks for yes or no. Only a yes runs `make_payment`. The outcome and confirmation number are spoken as plain speech the caller can't cut off.
-10. **Back to the AI.** The front door reconnects ConversationRelay to the same Orchestrator conversation. "Anything else?" is spoken as an interruptible greeting, and the payment result goes to the model as the answer to its original payment tool call. Every scripted step's result is handed back this way, so the model's history holds what the caller heard even though the front door said it. For example, after a checking balance read-out the caller can ask "and what about my savings?", and the agent understands it as another balance request.
+10. **Back to the AI.** The front door reconnects Conversation Relay to the same Orchestrator conversation. "Anything else?" is spoken as an interruptible greeting, and the payment result goes to the model as the answer to its original payment tool call. Every scripted step's result is handed back this way, so the model's history holds what the caller heard even though the front door said it. For example, after a checking balance read-out the caller can ask "and what about my savings?", and the agent understands it as another balance request.
 11. **Escalation, if needed.** If the caller asks for a person, the agent calls `escalate` with a reason and a short summary. The front door masks the summary and revokes the token. Without Flex (the default) it reads a short briefing to the caller and ends the call (section 12); with Flex it returns `<Enqueue>` with task attributes. TaskRouter picks the queue, and the human agent who picks up the call in Flex sees a screen pop: the AI's summary of the conversation, the escalation reason, the caller's current verification level and language, and the tools already run. The caller doesn't have to repeat themselves.
 12. **Call end.** The status callback revokes any remaining token. Call state and journal entries expire by TTL.
 
 ### Why the call leaves the AI and comes back
 
-Each trip between the AI and the front door is a hand-off over ConversationRelay's `end` message and the `<Connect action>` callback. It costs a reconnect (on re-entry after a scripted step, connect to first word is 1.29 s p50 on Fargate; the production guide, section 1, has the table), and it is worth it because it gives scripted steps three guarantees:
+Each trip between the AI and the front door is a hand-off over Conversation Relay's `end` message and the `<Connect action>` callback. It costs a reconnect (on re-entry after a scripted step, connect to first word is 1.29 s p50 on Fargate; the production guide, section 1, has the table), and it is worth it because it gives scripted steps three guarantees:
 
 - the words are the bank's approved text, not the model's;
 - the model cannot skip, reword or fake the step;
@@ -196,7 +196,7 @@ After verification, the auth service issues an opaque random token (`secrets.tok
 When the caller asks for something above their level, the call goes up a level without starting over:
 
 1. The agent calls a tool. If it is an inline tool, `bank_tools` answers `AUTH_LEVEL_INSUFFICIENT`, and the agent calls `authenticate`. If it is a tool the front door runs (a balance, a payment, a transfer), the bridge starts the step-up itself at once. This **step-up shortcut** saves two model calls: a payment asked for at level 1 reaches the read-back after one model call instead of three.
-2. The bridge ends the ConversationRelay session with the hand-off. The front door asks only the missing factors.
+2. The bridge ends the Conversation Relay session with the hand-off. The front door asks only the missing factors.
 3. The auth service checks them and upgrades the token's level.
 4. The front door continues straight to the step the caller wanted (the read-back or the balance) and then returns the caller to the AI. The result answers the model's original tool call.
 
@@ -290,7 +290,7 @@ No, silence after one re-prompt, or cancel: nothing runs and the model gets `CAN
 
 ### Hand-off tools: leaving the AI on purpose
 
-`authenticate` starts a step-up and `escalate` transfers to a person (section 12). Both end the ConversationRelay session; the front door takes over. `end_call` is for a caller who says they are done: the front door says the goodbye in the caller's language, revokes the call's token and hangs up (reason `caller_done`, not an escalation, no queue). The front door can also escalate on its own, without the `escalate` tool, for the system-decided reasons in section 12.
+`authenticate` starts a step-up and `escalate` transfers to a person (section 12). Both end the Conversation Relay session; the front door takes over. `end_call` is for a caller who says they are done: the front door says the goodbye in the caller's language, revokes the call's token and hangs up (reason `caller_done`, not an escalation, no queue). The front door can also escalate on its own, without the `escalate` tool, for the system-decided reasons in section 12.
 
 ### Adding or changing a tool
 
@@ -400,10 +400,10 @@ There are two speech paths, and each is tuned for its job:
 
 | Aspect | Scripted questions (front door) | AI conversation (bridge) |
 | --- | --- | --- |
-| Twilio feature | `<Gather>` with keypad and speech | ConversationRelay |
+| Twilio feature | `<Gather>` with keypad and speech | Conversation Relay |
 | Speech to text | Twilio speech recognition with a Deepgram model | Deepgram |
 | Text to speech | TwiML `<Say>` voices (the Spanish menu line uses `Polly.Pedro-Neural`) | ElevenLabs |
-| Turn ends when | the digits are complete, `#`, or a speech timeout | ConversationRelay detects the end of the caller's utterance |
+| Turn ends when | the digits are complete, `#`, or a speech timeout | Conversation Relay detects the end of the caller's utterance |
 
 ### Ending a spoken answer as soon as it is complete
 
@@ -421,8 +421,8 @@ Factor prompts accept both, and the keypad wins when both arrive. `acceptSpokenF
 ### Barge-in
 
 - **During scripted questions**, each slot's `barge_in` decides whether the caller can cut the prompt.
-- **During scripted read-outs** (a balance, a step-up result), the words are spoken as ConversationRelay's welcome greeting, interruptible by speech or keypad (`scriptedBargeIn`, `any` by default). What the caller says goes to the agent as their next turn, with the read-out's full text in the result so the agent can answer or repeat it.
-- **Outcomes can't be cut off.** A payment or transfer done, a cancellation, a failure and insufficient funds are spoken as plain `<Say>` before the AI reconnects. ConversationRelay makes a whole greeting interruptible or not, so only the follow-up "Anything else?" is interruptible.
+- **During scripted read-outs** (a balance, a step-up result), the words are spoken as Conversation Relay's welcome greeting, interruptible by speech or keypad (`scriptedBargeIn`, `any` by default). What the caller says goes to the agent as their next turn, with the read-out's full text in the result so the agent can answer or repeat it.
+- **Outcomes can't be cut off.** A payment or transfer done, a cancellation, a failure and insufficient funds are spoken as plain `<Say>` before the AI reconnects. Conversation Relay makes a whole greeting interruptible or not, so only the follow-up "Anything else?" is interruptible.
 - **During the AI conversation**, an interrupt stops the agent's speech and the caller's words become the next turn.
 
 ### Keypad shortcuts in the AI session
@@ -433,9 +433,9 @@ The digits never reach the model, the logs or the traces. The bridge reads each 
 
 ### Caller silence
 
-The bridge watches for silence itself, using ConversationRelay's speaker events (`clientSpeaking`, `agentSpeaking`): the wait pauses while the caller speaks and counts from the end of the agent's speech, so a caller who starts a long sentence late isn't cut off.
+The bridge watches for silence itself, using Conversation Relay's speaker events (`clientSpeaking`, `agentSpeaking`): the wait pauses while the caller speaks and counts from the end of the agent's speech, so a caller who starts a long sentence late isn't cut off.
 
-- After 4 s of silence (7 s after the opening greeting), the bridge repeats the last message, straight to ConversationRelay, without a model call.
+- After 4 s of silence (7 s after the opening greeting), the bridge repeats the last message, straight to Conversation Relay, without a model call.
 - After two repeats (three chances in all), it escalates to a person with reason `no_input`, or hangs up with a goodbye if configured.
 - Any speech, key press or interrupt resets the count. A repeat that collides with the caller starting to speak isn't counted.
 
@@ -467,7 +467,7 @@ A tool can have several phrases, rotated per call. A phrase may contain placehol
 
 ### Hand-offs and prefetch
 
-For a balance, the bridge fetches the balance at the moment of the tool call, in parallel with the phrase, and hands it to the front door, so the read-out doesn't wait for a second fetch. With `masking.end_mode=wait` the hand-off waits for the phrase's estimated end (at most 2.5 s by default). The built-in default is `wait`, and the seed sets `immediate`: ConversationRelay finishes speaking the phrase after `end`, so the bridge sends `end` at once and the caller hears no extra silence, about 1 s saved per hand-off.
+For a balance, the bridge fetches the balance at the moment of the tool call, in parallel with the phrase, and hands it to the front door, so the read-out doesn't wait for a second fetch. With `masking.end_mode=wait` the hand-off waits for the phrase's estimated end (at most 2.5 s by default). The built-in default is `wait`, and the seed sets `immediate`: Conversation Relay finishes speaking the phrase after `end`, so the bridge sends `end` at once and the caller hears no extra silence, about 1 s saved per hand-off.
 
 ### Effect on silence
 
@@ -492,7 +492,7 @@ The agent uses three kinds of context, each with its own store and its own rule 
 | --- | --- | --- | --- |
 | The call's conversation history | AgentCore Memory, short-term | Every turn | What was said and tool results in this call, so any bridge task (or a new Runtime session) can resume the call |
 | The customer's profile | The bank's records (`customers` table) | After verification only | First name and account details for the system prompt |
-| What earlier conversations left | Twilio Conversation Memory, through TAC | After verification only | Profile traits and recall from earlier conversations |
+| What earlier conversations left | Conversational Memory, through TAC | After verification only | Profile traits and recall from earlier conversations |
 
 ### Memory only after verification
 
@@ -520,7 +520,7 @@ After a call ends, one summary and up to 5 observations are written to Memory. T
 
 If the verified customer's record has no Memory identifier, nothing is written.
 
-**What a recap never holds:** verification answers, one-time codes, card, account or Social Security digits, or any factor value. Three steps remove them, run on the transcript before the model sees it and on the model's output. (1) The factor values spoken on this call are removed by exact match, whether said as digits or as number words (English and Spanish, "nine four one oh five"), even with fillers or punctuation between the parts ("nine four, uh, one oh five") within one line of the transcript. (2) Any run of 4 or more digits or number words is masked (dates, money amounts and clock times such as 10:30 written as digits are kept when they stand on their own). (3) Comprehend masks the remaining PII. This lowers the risk; it doesn't promise that no sensitive text is left. If redaction fails or is switched off, nothing is written. Twilio Memory has no PII control of its own: Twilio's documentation says it is "not intended for use with sensitive information about individuals", and it isn't PCI or HIPAA. So this scrub is the only one between the call and Memory.
+**What a recap never holds:** verification answers, one-time codes, card, account or Social Security digits, or any factor value. Three steps remove them, run on the transcript before the model sees it and on the model's output. (1) The factor values spoken on this call are removed by exact match, whether said as digits or as number words (English and Spanish, "nine four one oh five"), even with fillers or punctuation between the parts ("nine four, uh, one oh five") within one line of the transcript. (2) Any run of 4 or more digits or number words is masked (dates, money amounts and clock times such as 10:30 written as digits are kept when they stand on their own). (3) Comprehend masks the remaining PII. This lowers the risk; it doesn't promise that no sensitive text is left. If redaction fails or is switched off, nothing is written. Conversational Memory has no PII control of its own: Twilio's documentation says it is "not intended for use with sensitive information about individuals", and it isn't PCI or HIPAA. So this scrub is the only one between the call and Memory.
 
 The policy switch `memory.write` (default on) turns writing off without a deploy. The recap writes one log line per call, `recap_written` or `recap_skipped` with the reason. It carries the call SID and profile ID, never the recap text.
 
@@ -538,7 +538,7 @@ Conversation Orchestrator records the call as one conversation, linked to the cu
 
 ### Retention
 
-AgentCore short-term memory keeps events for 3 days, the service minimum, encrypted with the project's customer-managed key, with no long-term strategies. It holds full call transcripts, so production should set an expiry its retention policy approves and document it. Twilio Memory is the only cross-channel store.
+AgentCore short-term memory keeps events for 3 days, the service minimum, encrypted with the project's customer-managed key, with no long-term strategies. It holds full call transcripts, so production should set an expiry its retention policy approves and document it. Conversational Memory is the only cross-channel store.
 
 ## 12. Escalation to a human: queue, summary and screen pop
 
@@ -664,7 +664,7 @@ Logs are JSON lines keyed by CallSid, with event names, counts, durations, error
 
 ### What Conversational Intelligence does and doesn't do
 
-Twilio's Conversational Intelligence operators summarize a conversation and score sentiment, next best response and script adherence. They don't transcribe: Twilio's speech-to-text does, in ConversationRelay for the AI part and in real-time transcription for the human part. They don't redact either. The Orchestrator transcripts stay unredacted in Twilio. Classic Intelligence's `auto_redaction` redacts only its own copy of a transcript, not the Orchestrator's. The blueprint's Comprehend redaction covers the AI turns, the summary, the screen pop and the Memory recap, not the transcripts held in Twilio.
+Twilio's Conversational Intelligence operators summarize a conversation and score sentiment, next best response and script adherence. They don't transcribe: Twilio's speech-to-text does, in Conversation Relay for the AI part and in real-time transcription for the human part. They don't redact either. The Orchestrator transcripts stay unredacted in Twilio. Classic Intelligence's `auto_redaction` redacts only its own copy of a transcript, not the Orchestrator's. The blueprint's Comprehend redaction covers the AI turns, the summary, the screen pop and the Memory recap, not the transcripts held in Twilio.
 
 ### What the models see
 
@@ -813,7 +813,7 @@ A summary of the controls by surface. Identity and the token are in sections 4 a
 
 **The Basic credentials are a shared key, not the authentication boundary.** They appear in the number's webhook URLs, so anyone who can read the number's settings can read them; the Twilio signature is the boundary.
 
-**Twilio's Basic challenge.** For a URL with credentials, Twilio first sends the request without an `Authorization` header and repeats it only after a `401` with `WWW-Authenticate`. So a request without the header gets that 401 (logged as `twilio_basic_challenge`, not as a failure), and wrong credentials get a 403. ConversationRelay rejects credentials in a `wss://` URL, so the WebSocket relies on the signature and the nonce instead.
+**Twilio's Basic challenge.** For a URL with credentials, Twilio first sends the request without an `Authorization` header and repeats it only after a `401` with `WWW-Authenticate`. So a request without the header gets that 401 (logged as `twilio_basic_challenge`, not as a failure), and wrong credentials get a 403. Conversation Relay rejects credentials in a `wss://` URL, so the WebSocket relies on the signature and the nonce instead.
 
 **WAF rollout.** The managed rules start in `count` mode in dev and test, so a false positive can't block Twilio on the first deploy. Read the logs on real calls, then switch to `block` (the prod default).
 
@@ -921,7 +921,7 @@ Everything below except the live checks runs offline, with no AWS or Twilio cred
 | --- | --- |
 | Unit | Each module: the slot engine and validators, token handling, policy loading, TwiML builders, masking, redaction, the console's API |
 | Property-based (Hypothesis) | The design's correctness properties, for example that a token validates only for its own call and level, that no per-call text reaches a cached prompt segment, and that the log scrubber is idempotent |
-| Component | The front door with signed fake webhooks; the bridge with a ConversationRelay simulator |
+| Component | The front door with signed fake webhooks; the bridge with a Conversation Relay simulator |
 | End to end, in memory | Whole journeys with the front door, bridge and tools wired together; the security suite; a scan of logs at DEBUG for leaked values |
 | Infrastructure | CDK synth, cdk-nag, assertions on the security rules, schema parity between code and templates |
 | Live, on demand | The evaluation check (`-m live_eval`), latency benches against Bedrock, and the test calls you place after a deploy (the first-deploy checks) |
@@ -934,22 +934,22 @@ How the agent's answer reaches the caller and what happens when the model is slo
 
 ### Streaming the agent's text
 
-By default the caller starts hearing the agent's answer while the model is still writing it. The bridge passes each piece of text to ConversationRelay as it arrives (`text_release` `stream`, the default), instead of holding each model message until it ends (`message`). In a bench (Claude Haiku 5.5, 32 answer calls, one Region) that starts the answer about 0.26 s sooner at p50 and 0.45 s at p90.
+By default the caller starts hearing the agent's answer while the model is still writing it. The bridge passes each piece of text to Conversation Relay as it arrives (`text_release` `stream`, the default), instead of holding each model message until it ends (`message`). In a bench (Claude Haiku 5.5, 32 answer calls, one Region) that starts the answer about 0.26 s sooner at p50 and 0.45 s at p90.
 
 **How an answer reaches the caller.**
 
 1. Bedrock streams the model's output in small chunks. The bridge's agent client reads them as they come. Reasoning is a separate block in the stream and never goes past the client, in either mode.
-2. Each chunk of answer text goes to ConversationRelay at once, through TAC, as a text token. TAC doesn't buffer. When the answer ends the bridge sends the closing token (`last: true`).
+2. Each chunk of answer text goes to Conversation Relay at once, through TAC, as a text token. TAC doesn't buffer. When the answer ends the bridge sends the closing token (`last: true`).
 3. The first chunk also stops latency masking: once the agent has started answering, no "one moment" or tool phrase is spoken (section 10).
-4. ConversationRelay converts the text to speech and decides when to start speaking. It starts speaking 0.2 to 0.3 s after the first chunk, against about 0.15 s for a whole message, so it takes back part of the gain. After that the voice never runs dry: the model writes about 1,000 characters a second, the voice speaks about 15.
+4. Conversation Relay converts the text to speech and decides when to start speaking. It starts speaking 0.2 to 0.3 s after the first chunk, against about 0.15 s for a whole message, so it takes back part of the gain. After that the voice never runs dry: the model writes about 1,000 characters a second, the voice speaks about 15.
 5. Twilio recommends this: send tokens as soon as they are available, untrimmed. Sending by sentence instead would save only 0.04 s, so the bridge sends every chunk.
 
 **Narration before a tool call.** Text already sent can't be taken back, and this is the one thing streaming changes. In `message` mode the bridge drops any text that shares a model message with a tool call ("I'll check that now"), so the caller never hears narration. In `stream` mode the rule becomes: nothing is spoken after a tool call has started, and text spoken before one is logged (`ai_text_spoken_before_tool`, a length and the tool name, never the words). It is a structural check on the message, with no phrase matching. With reasoning on the model rarely writes such text; with reasoning off it often does, so the deploy refuses `stream` with `thinking` `off`. If it happens, the tool call runs as usual.
 
 **Hand-offs, barge-in and failures.**
 
-- **Hand-off:** the bridge ends the AI session as soon as the agent calls a hand-off tool. ConversationRelay finishes speaking the words it already has before the scripted step starts, so nothing is cut off and no hold is needed (`masking.end_mode=immediate`, the seeded value; the built-in default is `wait`).
-- **Barge-in:** when the caller speaks over the agent, ConversationRelay stops the voice and TAC closes the bridge's answer stream, so no more text is sent.
+- **Hand-off:** the bridge ends the AI session as soon as the agent calls a hand-off tool. Conversation Relay finishes speaking the words it already has before the scripted step starts, so nothing is cut off and no hold is needed (`masking.end_mode=immediate`, the seeded value; the built-in default is `wait`).
+- **Barge-in:** when the caller speaks over the agent, Conversation Relay stops the voice and TAC closes the bridge's answer stream, so no more text is sent.
 - **Model failure mid-answer:** the caller hears the apology, then the retried answer from the start. The first words may be heard twice; the apology is never cut.
 
 **Choosing the mode.**
@@ -960,7 +960,7 @@ By default the caller starts hearing the agent's answer while the model is still
 | Text written next to a tool call | Spoken if written before the call, then logged | Never spoken |
 | Model reasoning | Must be on (`adaptive` or `default`) | On or off |
 
-Switch with a Bridge deploy (`text_release` in `modelParams`, `message` or `stream`); calls in progress finish on the old tasks. The bridge logs its mode at start-up (`agent_text_release`). Each `turn` line carries the bridge's part of the wait (`wait_ms`), and `agent_speech_started` carries ConversationRelay's (`ms_after_first_text`). How much of the gain reaches the caller's ear is a known limit (section 22).
+Switch with a Bridge deploy (`text_release` in `modelParams`, `message` or `stream`); calls in progress finish on the old tasks. The bridge logs its mode at start-up (`agent_text_release`). Each `turn` line carries the bridge's part of the wait (`wait_ms`), and `agent_speech_started` carries Conversation Relay's (`ms_after_first_text`). How much of the gain reaches the caller's ear is a known limit (section 22).
 
 ### When the model is slow or down: failover
 
@@ -996,7 +996,7 @@ This section collects what the rest of the guide leaves out on purpose: known li
 - **AI disclosure wording** is a sample. The opening greeting gives the recording and transcription notice, and every AI greeting says "the OwlBank virtual agent". Wording and placement are the deploying bank's compliance decision, and its counsel should review them for its jurisdictions.
 - **An unverified caller's recap can mix people on a shared phone** (section 11, "How a call reaches a profile").
 - **Slot modes are covered by automated tests** (a ZIP correction, Spanish card names, `generative` mode). Behavior on real calls varies with speech recognition, so test your own prompts and languages.
-- **Streaming's gain at the caller's ear is smaller than its model-side gain.** The bench measured 0.26 s p50 and 0.45 s p90 per answer. ConversationRelay starts speaking about 100 to 150 ms later on streamed fragments than on a whole message, which takes back part of that. A caller-side difference of about 0.2 s is too small to resolve with the number of calls measured.
+- **Streaming's gain at the caller's ear is smaller than its model-side gain.** The bench measured 0.26 s p50 and 0.45 s p90 per answer. Conversation Relay starts speaking about 100 to 150 ms later on streamed fragments than on a whole message, which takes back part of that. A caller-side difference of about 0.2 s is too small to resolve with the number of calls measured.
 - **Not load-tested.** Size tasks, quotas, trace sampling and cost for your own volume before production.
 
 ### Evaluation limits
@@ -1012,7 +1012,7 @@ This section collects what the rest of the guide leaves out on purpose: known li
 The design does not depend on either of these. Confirm them with Twilio before relying on them:
 
 - Whether `<Gather>` digits appear in Twilio logs without PCI Mode (section 13, "Compliance notes").
-- Whether ConversationRelay WebSockets use Twilio Static Proxy, which matters for IP allow-listing.
+- Whether Conversation Relay WebSockets use Twilio Static Proxy, which matters for IP allow-listing.
 
 ### Possible extensions
 
@@ -1037,11 +1037,11 @@ Each needs design work first.
 | AgentCore Runtime | AWS service that can host the bridge, one microVM per call (opt-in hosting) |
 | ANI | The caller's phone number (caller ID). This guide says "caller ID"; `ani` is the `identity_source` value for it (section 12) |
 | Barge-in | The caller interrupting speech |
-| Bridge | The container that holds the ConversationRelay WebSocket and runs the agent loop |
+| Bridge | The container that holds the Conversation Relay WebSocket and runs the agent loop |
 | Call-bound token | The opaque credential issued after verification, valid only for one call and up to its level |
 | Catalog (prompt catalog) | Every sentence the system speaks itself, per language, plus the agent's system prompt |
 | Comprehend | Amazon Comprehend, the AWS service that detects PII in free text; the code then masks what it finds |
-| ConversationRelay | Twilio's managed speech-to-text and text-to-speech over a WebSocket to your server |
+| Conversation Relay | Twilio's managed speech-to-text and text-to-speech over a WebSocket to your server |
 | Deterministic | Scripted, with fixed wording and no model decision |
 | Early digits | Ending a spoken-digit question as soon as a partial result holds the whole answer |
 | Flex | Twilio Flex, the agent desktop where a human takes an escalated call |
@@ -1053,7 +1053,7 @@ Each needs design work first.
 | Level-0 tool | A tool with no customer data, served through the Gateway |
 | Masking | Filling a wait with a scripted phrase (section 10). Not to be confused with masking PII in text, which replaces it with `[TYPE]` |
 | Masking phrase | A short scripted phrase that fills a model or tool wait |
-| Memory (Twilio Conversation Memory) | The customer's profile and what earlier conversations left; recalled only after verification (section 11) |
+| Memory (Conversational Memory) | The customer's profile and what earlier conversations left; recalled only after verification (section 11) |
 | Mode (slot mode) | How much a model may help resolve a scripted answer: `deterministic`, `assisted` or `generative` (section 8) |
 | Nonce | A one-time value in the WebSocket URL that stops a replayed connection |
 | Orchestrator | Twilio Conversation Orchestrator: records the call as one conversation |
@@ -1068,6 +1068,6 @@ Each needs design work first.
 | Step-up shortcut | Starting a step-up straight from the bridge, without another model call |
 | STIR/SHAKEN (`StirVerstat`) | The carrier attestation that tells whether caller ID can be trusted |
 | Strands | The open-source agent framework the bridge uses for its loop |
-| TAC | Twilio Agent Connect, the SDK the bridge uses for ConversationRelay, Orchestrator and Memory |
+| TAC | Twilio Agent Connect, the SDK the bridge uses for Conversation Relay, Orchestrator and Memory |
 | TaskRouter | Twilio's routing service: queues, workflow and workers behind Flex |
 | Verify | Twilio Verify, which sends the one-time code by SMS |

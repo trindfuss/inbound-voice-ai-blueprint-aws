@@ -10,9 +10,9 @@ A reference build of an AI phone line for a fictional bank, OwlBank, on Twilio a
 
 1. Twilio Voice calls the **front door** (API Gateway REST, WAF, the `frontdoor` Lambda). The front door answers with TwiML (Twilio's XML call instructions): language choice, lookup of the calling number, factor collection with `<Gather>` and a slot engine, verification through the `auth_service` Lambda, step-up, scripted tools, escalation (a spoken briefing by default, `<Enqueue>` to Flex when Flex is enabled).
 2. Answers resolve in this order: keypad, then parsed spoken words (digits inside a sentence too), then, if the policy allows, an LLM classifier that sees the words with every number redacted.
-3. Once the caller is verified, the front door connects the call to **ConversationRelay**. Twilio streams the caller's speech as text over a WebSocket to the **bridge** (`src/tac_bridge`, FastAPI, Fargate by default). The bridge runs Twilio Agent Connect in Orchestrator mode and runs the agent loop itself with Strands, calling Claude on Bedrock. History lives in AgentCore Memory.
+3. Once the caller is verified, the front door connects the call to **Conversation Relay**. Twilio streams the caller's speech as text over a WebSocket to the **bridge** (`src/tac_bridge`, FastAPI, Fargate by default). The bridge runs Twilio Agent Connect in Orchestrator mode and runs the agent loop itself with Strands, calling Claude on Bedrock. History lives in AgentCore Memory.
 4. Customer-data tools are inline tools: the loop pauses on a call and the bridge runs it against the `bank_tools` Lambda with the call-bound token. Level-0 tools (branch hours, FAQ) go through AgentCore Gateway to `level0_tools`. While the agent or a tool works, the bridge speaks short scripted phrases from the catalog (latency masking).
-5. Hand-off tools (`authenticate`, `escalate`, `end_call`) end the ConversationRelay session and return the call to the front door. Escalation reads a briefing and ends the call by default; with Flex enabled (both `workspaceSid` and `workflowSid` in the setup outputs file, from `twilio_setup.py --with-flex`) it enqueues the call to a Flex agent, and the Flex plugin fetches the redacted call timeline from `context_api`.
+5. Hand-off tools (`authenticate`, `escalate`, `end_call`) end the Conversation Relay session and return the call to the front door. Escalation reads a briefing and ends the call by default; with Flex enabled (both `workspaceSid` and `workflowSid` in the setup outputs file, from `twilio_setup.py --with-flex`) it enqueues the call to a Flex agent, and the Flex plugin fetches the redacted call timeline from `context_api`.
 6. State lives in DynamoDB (customers, tokens, calls, segments, policy, catalog) under a customer-managed KMS key.
 
 Diagram: `docs/diagrams/owlbank-architecture.md`. Start with `docs/solution-guide.md` for how and why.
@@ -30,7 +30,7 @@ Diagram: `docs/diagrams/owlbank-architecture.md`. Start with `docs/solution-guid
 | `scripts/` | Operator scripts: `seed.py`, `populate_secrets.py`, `check_secrets.py`, `twilio_setup.py`, `deploy_flex_plugin.py`, `assign_agent_skills.py`, `prompt_suite.py`, `check_resolver.py`, `hash_tool.py`, `masking.py`, `call_timeline.py`, `memory_history.py`, `web_activity.py` and `rehearse_human_leg.py`. Mutating scripts default to `--dry-run`, except `deploy_flex_plugin.py`, which deploys unless you pass `--dry-run` |
 | `scripts/bench/` | Latency benchmark scripts; their notes are in the top-level `bench/README.md` |
 | `data/` | Seed data: `fixtures.json` (fictional customers), `policy.json`, `prompt_catalog.json` (en-US, es-US), `faq.json`, `prompt_suite.json` and `prompt_validation.json` |
-| `tests/` | `tests/unit/`, `tests/property/` (Hypothesis), `tests/component/` (signed fake webhooks, ConversationRelay simulator), `tests/e2e/` (front door, bridge and tools wired in memory), `tests/live/` (needs AWS, off by default) |
+| `tests/` | `tests/unit/`, `tests/property/` (Hypothesis), `tests/component/` (signed fake webhooks, Conversation Relay simulator), `tests/e2e/` (front door, bridge and tools wired in memory), `tests/live/` (needs AWS, off by default) |
 | `docs/` | `docs/solution-guide.md`, `docs/production-guide.md`, `docs/runbook.md`, `docs/diagrams/` |
 
 CDK stacks (`infra/owlbank_infra/`): `OwlBankData`, `OwlBankNetwork`, `OwlBankAgent`, `OwlBankBridgeImage`, `OwlBankBridge`, `OwlBankCompute`, `OwlBankApi`, and the optional `OwlBankAdmin`. The table of what each holds is in `infra/README.md`.
@@ -144,7 +144,7 @@ The full deploy steps are in `README.md` ("Deploy") and `infra/README.md` ("Firs
 | Flex plugin install and test | `flex-plugin/README.md` |
 | Benchmarks | `bench/README.md` |
 | Architecture diagram | `docs/diagrams/owlbank-architecture.md` |
-| Twilio product details (Voice, ConversationRelay, Verify, Memory, Flex) | The Twilio Skills and docs MCP in [github.com/twilio/ai](https://github.com/twilio/ai) (MCP endpoint `https://mcp.twilio.com/docs`); check current Twilio docs before changing Twilio-facing behavior |
+| Twilio product details (Voice, Conversation Relay, Verify, Memory, Flex) | The Twilio Skills and docs MCP in [github.com/twilio/ai](https://github.com/twilio/ai) (MCP endpoint `https://mcp.twilio.com/docs`); check current Twilio docs before changing Twilio-facing behavior |
 
 ### Twilio skills (optional)
 

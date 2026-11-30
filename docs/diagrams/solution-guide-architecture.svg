@@ -14,7 +14,7 @@
 <text class="ink" x="132" y="184" text-anchor="middle" font-weight="600">Programmable Voice</text>
 <text class="quiet" x="132" y="200" text-anchor="middle" font-size="11.5">webhooks and Gather</text>
 <rect class="edge" fill="none" stroke-width="1.25" x="40" y="232" width="184" height="72" rx="8"/>
-<text class="ink" x="132" y="256" text-anchor="middle" font-weight="600">ConversationRelay</text>
+<text class="ink" x="132" y="256" text-anchor="middle" font-weight="600">Conversation Relay</text>
 <text class="quiet" x="132" y="272" text-anchor="middle" font-size="11.5">Deepgram speech to text</text>
 <text class="quiet" x="132" y="288" text-anchor="middle" font-size="11.5">ElevenLabs text to speech</text>
 <rect class="edge" fill="none" stroke-width="1.25" x="40" y="320" width="184" height="56" rx="8"/>
