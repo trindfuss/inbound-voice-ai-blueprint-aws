@@ -1,5 +1,9 @@
 # OwlBank inbound voice blueprint
 
+> [!IMPORTANT]
+> **This repository has moved to [github.com/twilio-samples/inbound-voice-ai-blueprint-aws](https://github.com/twilio-samples/inbound-voice-ai-blueprint-aws).**
+> This copy is no longer updated. Use the new repository for the latest code, issues and pull requests. The call walkthrough is now at [twilio-samples.github.io/inbound-voice-ai-blueprint-aws](https://twilio-samples.github.io/inbound-voice-ai-blueprint-aws/demo/call-walkthrough.html).
+
 A reference build of an AI phone line for a fictional bank, OwlBank. Callers reach a Twilio number, choose English or Spanish, and verify themselves with keypad or spoken factors before an AI agent can see any of their data. The agent answers questions, reads balances and transactions, takes payments after a step-up, and escalates. By default an escalation reads the caller a short briefing of the context an agent would have received and ends the call. With Flex added ([docs/add-flex.md](docs/add-flex.md)) it hands the call to a human agent with a context panel (screen pop).
 
 **What it covers.** The bridge runs the agent loop itself on Strands (an open-source agent framework). Around it:
