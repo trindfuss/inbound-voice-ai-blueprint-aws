@@ -1,6 +1,6 @@
-# Latency benchmarks
+# Latency and load benchmarks
 
-Four scripts in `scripts/bench/` measure latency on your own deployment, and a fifth, `slot_path_bench.py`, times the front door's slot code offline. Each writes JSON to `bench/results/`, which is git-ignored and created on the first run, so your runs are never committed by accident. Run every command from the repository root.
+Four scripts in `scripts/bench/` measure latency on your own deployment, `slot_path_bench.py` times the front door's slot code offline, and two more, `bridge_load_sim.py` and `agent_load.py`, measure what concurrent calls cost (see "Load simulation"). Each writes JSON to `bench/results/`, which is git-ignored and created on the first run, so your runs are never committed by accident. Run every command from the repository root.
 
 | Script | Measures | Needs |
 |---|---|---|
@@ -9,6 +9,8 @@ Four scripts in `scripts/bench/` measure latency on your own deployment, and a f
 | `slot_model_bench.py` | The model-assisted slot resolver per mode: latency, tokens and cost per 1,000 calls over fixed synthetic answers | AWS credentials, and Bedrock model-invocation logging that is off or doesn't log text (see "Logging guard" below) |
 | `slot_path_bench.py` | The slot code alone: the partial-result check and the final answer's deterministic decision, per call, over the golden corpus's answers | Nothing: offline, no AWS |
 | `handshake_timer.py` | The WebSocket handshake to the AgentCore Runtime, on new and on pre-warmed sessions (`bridgeHosting=agentcore` only) | AWS credentials, and `infra/cdk-outputs.json` or `--runtime-arn` |
+| `bridge_load_sim.py` | The bridge's own code under N concurrent simulated calls: CPU, memory, event-loop lag and the delay it adds to a turn. A scripted agent, so no model cost | Nothing: offline, no AWS |
+| `agent_load.py` | The real agent path (Strands on Bedrock, the Gateway and Memory) under N concurrent callers: response time, CPU per model call, memory and errors | AWS credentials, `infra/cdk-outputs.json`, and a Bedrock bill: a few model calls per scenario |
 
 ## Prerequisites
 
@@ -48,7 +50,7 @@ Scenarios (one step is one caller utterance; tool results are stubs from the fic
 | `balance_then_bargein` | Balance (hand-off to the front door), then the caller's words over the read-out arrive with the result and lead to transactions |
 | `payment_stepup` | Payment: `AUTH_LEVEL_INSUFFICIENT`, step-up hand-off, retry hand-off to the scripted confirmation, then "transfer me to an agent" |
 
-`--scenarios` picks a subset. `--cold` skips the warm-up. `--tracing on|off` (default `off`) installs the bridge's telemetry in the process, so you can compare a run with call observability against one without.
+`--scenarios` picks a subset. `--cold` skips the warm-up (a session's prebuild; the client itself is always started as the bridge starts it: built and prewarmed off the event loop, start-up objects frozen). `--tracing on|off` (default `off`) installs the bridge's telemetry in the process, so you can compare a run with call observability against one without.
 
 ### Reading the results
 
@@ -195,3 +197,47 @@ uv run python scripts/bench/slot_path_bench.py --limit 10 --no-write
 ```
 
 **Result file:** `bench/results/slot_path-<label>-<UTC>.json`. Per path (`partial`, `parse`): `calls`, `mean_us`, `p50_us`, `p95_us`, `p99_us`, `max_us` (microseconds) and `within_budget` (mean and p99 both within 1 ms). It holds no input text.
+
+## Load simulation
+
+Two scripts, one per half of the question "how many calls can one bridge task hold": what the bridge's own code costs, and what the real agent path costs. Neither touches the deployed bridge, the load balancer or Twilio, so they size CPU, memory and delay in one process, not a whole deployment. The results the blueprint measured, and what they mean for sizing, are in `docs/production-guide.md`, section 1, "Load test and scale-out".
+
+### Bridge load simulation (offline)
+
+`bridge_load_sim.py` connects N simulated Conversation Relay calls to the real TAC library and the bridge (the simulator the component tests use). The agent is scripted: a reply of `--chunks` text chunks, `--chunk-delay` seconds apart, so a turn lasts as long as a streamed sentence and the model costs nothing. Callers speak about every `--period` seconds. Each level connects its calls over a ramp, then measures a steady-state window of `--duration` seconds.
+
+```bash
+uv run python scripts/bench/bridge_load_sim.py
+uv run python scripts/bench/bridge_load_sim.py --levels 50,200,800 --period 6 --label laptop
+uv run python scripts/bench/bridge_load_sim.py --levels 5 --duration 5 --no-write
+```
+
+**Result file:** `bench/results/bridge_load_sim-<label>-<UTC>.json`: the conditions (Python, uvloop, CPU count, the period and reply shape) and, per level, `cpu_util_one_core` (1.0 is one core), `cpu_ms_per_turn`, `turn_s_p50` and `turn_s_p99`, `added_ms_p50` and `added_ms_p99` (how far a turn ran past the scripted stream time), `loop_lag_ms_p99` and `loop_lag_ms_max`, `peak_rss_mb` and `errors`. It stops at the first level with an error or a process above 90 % of one core.
+
+The agent here is the plain scripted fake, because the Strands-backed test agent shares one model script across calls. So the real Strands client's CPU (about 1.5 ms per turn, measured separately), Bedrock, the Gateway, Memory, the bridge's DynamoDB and journal writes (the store is in memory) and the WebSocket and TLS hop are all left out. Read its CPU as a floor.
+
+### Agent load (real Bedrock)
+
+`agent_load.py` builds the real `StrandsAgentClient` exactly as `agent_bench.py` does (same model, caching and stack-output flags; `--prompt-caching` defaults to `on` here, the bridge's default) and runs `--levels` callers at once. Each caller runs `--rounds` scenarios from `agent_bench.py`'s set (a greeting, a Gateway tool, an inline tool, a hand-off with a barge-in), pausing `--think` seconds between them. `--scenarios-per-call N` keeps N of a caller's scenarios in one session, so each call has several turns and opens one session, as a real call does; the default, 1, opens a session per scenario, which overstates the session-start rate and its cost. Tool results are the stubs `agent_bench.py` uses.
+
+```bash
+uv run python scripts/bench/agent_load.py --levels 1,5,10,20 --rounds 3
+uv run python scripts/bench/agent_load.py --levels 5 --rounds 2 --label smoke --no-write
+uv run python scripts/bench/agent_load.py --levels 40 --rounds 3 --allow-large
+uv run python scripts/bench/agent_load.py --levels 10,15,20 --rounds 8 --scenarios-per-call 4 --allow-large
+uv run python scripts/bench/agent_load.py --levels 5,10,20 --rounds 3 --io-threads 0
+```
+
+It bills Bedrock: a few model calls per scenario, `levels x rounds` scenarios in all. Without `--allow-large` it refuses more than 300 scenarios. It stops at the first level where more than `--max-error-share` (default 25 %) of the steps fail, so a quota wall isn't retried into a bill. The client starts as the bridge's does before the first level: built and prewarmed in a worker thread (the Gateway lists its tools there, off the event loop), with the prompt catalog read once, and the objects alive after start-up frozen (`gc_frozen`), so the first level doesn't carry start-up costs. Sessions are still built on the first turns, so a small first level as a warm-up still helps.
+
+`--io-threads` sets the threads in the event loop's default pool, which carries each streamed Bedrock reply for its whole length, the bank tool calls and Memory writes. Leave it out to use the bridge's own setting (`OWLBANK_BRIDGE_IO_THREADS`, 64 by default), give a number to try another size, or `0` for Python's own pool (the CPU count plus four, 5 or 6 threads on a small Fargate task), which caps a task at about 2.9 model calls a second whatever its CPU. The result file records the setting as `io_threads` (`python` for `0`) with the host's `cpus`.
+
+**Result file:** `bench/results/agent_load-<label>-<UTC>.json`: the model settings and the conditions and, per level, `scenarios` and `sessions`, `response_s_p50`, `response_s_p90` and `response_s_p99` over the answered steps, `model_hops`, `cpu_util_one_core`, `cpu_ms_per_model_hop`, `loop_lag_ms_p99` and `loop_lag_ms_max`, `peak_rss_mb`, `errors` and `error_kinds` (a Bedrock throttle appears here by name). No text.
+
+The callers are busier than real ones: a model call every one to two seconds each, against a real caller's turn every few seconds. Read `cpu_ms_per_model_hop`, not the CPU share per caller.
+
+**What to read for latency: `loop_lag_ms_p99` with the reply time.** A stall delays the text frames of every call on the task. On Fargate at 1 vCPU `loop_lag_ms_p99` stayed at 2 to 9 ms up to 31 % CPU and rose to 20 ms at 41 %, where the median reply also rose about 0.3 s; set the CPU target below the CPU where either starts to rise. `loop_lag_ms_max` was 33 to 290 ms up to 31 % CPU. Single stalls of several hundred milliseconds at the lightest levels are not a capacity effect: they point to full garbage-collection pauses, which is what bedrock-agentcore 1.24.1 caused (300 to 800 ms at every level) before the bridge moved to 1.30.0 and froze its start-up objects. Check `gc_frozen` in the run's log and the bedrock-agentcore version before you read such a run as load. The script leaves out the bridge's DynamoDB and journal writes, the WebSocket hop and `bank_tools`, and it never closes its sessions, so its memory figure says little about a live call.
+
+### From these figures to a task size
+
+Calls per core is `seconds between a caller's turns / (model calls per turn x CPU seconds per model call)`. Use the model calls per turn of your own traffic (the measured scenario mix averaged 1.4) and `cpu_ms_per_model_hop` from `agent_load.py`, then multiply by the task's vCPUs. A laptop core is faster than a Fargate vCPU, so run the scripts on a machine with the task's vCPU count and CPU family before you trust the product, and add the bridge's own DynamoDB and journal cost, which these scripts leave out. Autoscaling is optional (`bridgeMaxTasks`); its default CPU target, 30 %, comes from a Fargate run at 1 vCPU (`bridgeCpu=1024`) with multi-turn sessions (`--scenarios-per-call 4`). Rerun `agent_load.py` on your task size before you change `bridgeCpu` or the target: see the production guide, section 1, "Load test and scale-out".

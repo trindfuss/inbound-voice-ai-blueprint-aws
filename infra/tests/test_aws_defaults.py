@@ -1,7 +1,7 @@
 """The project AWS defaults, asserted over every synthesized template.
 
 The mode-independent checks run over ``synth_matrix`` (conftest ``MATRIX``): the four Fargate
-context sets and ``agentcore`` x {vpc, public} x {dev, prod-with-ack}. Checks of resources only one hosting has branch on
+context sets, the Fargate autoscaling variant (``bridgeMaxTasks`` set) and ``agentcore`` x {vpc, public} x {dev, prod-with-ack}. Checks of resources only one hosting has branch on
 ``synth.cfg.is_agentcore``; those of the ALB,
 target group and ECS tasks stay on the Fargate ``synth_any``.
 """
@@ -103,8 +103,9 @@ def _is_token_key_guard(synth, stack: str, lid: str, st) -> bool:
 
 #: The only Deny statements allowed a "*" principal. A new one needs a reviewed change here.
 DENY_STAR_ALLOWLIST = {
-    "tls-only deny (log bucket, alarm topic)": lambda synth, stack, lid, st, rtype:
-        _is_tls_only_deny(st) and rtype in ("AWS::S3::BucketPolicy", "AWS::SNS::TopicPolicy"),
+    "tls-only deny (log bucket, alarm topic, stop-record dead-letter queue)": lambda synth, stack, lid, st, rtype:
+        _is_tls_only_deny(st) and rtype in ("AWS::S3::BucketPolicy", "AWS::SNS::TopicPolicy",
+                                            "AWS::SQS::QueuePolicy"),
     "token key guard (AWS-H1)": lambda synth, stack, lid, st, rtype: _is_token_key_guard(synth, stack, lid, st),
 }
 
@@ -165,16 +166,18 @@ def test_lambda_permissions_scoped_to_source(synth_matrix):
 
 #: Every resource type that carries a policy document today. A new type needs a review here.
 POLICY_BEARING_TYPES = {"AWS::IAM::Role", "AWS::IAM::Policy", "AWS::KMS::Key", "AWS::S3::BucketPolicy",
-                        "AWS::SNS::TopicPolicy"}
-RESOURCE_POLICY_TYPES = {"AWS::KMS::Key", "AWS::S3::BucketPolicy", "AWS::SNS::TopicPolicy",
+                        "AWS::SNS::TopicPolicy", "AWS::SQS::QueuePolicy"}
+RESOURCE_POLICY_TYPES = {"AWS::KMS::Key", "AWS::S3::BucketPolicy", "AWS::SNS::TopicPolicy", "AWS::SQS::QueuePolicy",
                          "AWS::SecretsManager::ResourcePolicy", "AWS::Logs::ResourcePolicy",
                          "AWS::ApiGateway::RestApi"}
 
 
 def test_policy_bearing_types_are_known(synth_matrix):
     found = {t for _, _, t, _ in _statements_typed(synth_matrix)}
-    # agentcore: no ALB, so no access-log bucket and no bucket policy.
-    assert found == POLICY_BEARING_TYPES - ({"AWS::S3::BucketPolicy"} if synth_matrix.cfg.is_agentcore else set())
+    # agentcore: no ALB, so no access-log bucket and no bucket policy; no ECS task, so no stop-record
+    # dead-letter queue.
+    assert found == POLICY_BEARING_TYPES - ({"AWS::S3::BucketPolicy", "AWS::SQS::QueuePolicy"}
+                                            if synth_matrix.cfg.is_agentcore else set())
 
 
 def test_resource_policies_have_no_star_allow(synth_matrix):
@@ -289,13 +292,13 @@ def _is_allowed_log_delivery(st) -> bool:
 def test_tables_encrypted_with_cmk_with_pitr(synth_matrix):
     refs = _cmk_refs(synth_matrix)
     tables = list(synth_matrix.resources("AWS::DynamoDB::Table"))
-    # Plus modelstats (always built, 6.3), which has no PITR on purpose.
-    assert len(tables) == 8
+    # Plus modelstats and bridgestops (always built), which have no PITR on purpose.
+    assert len(tables) == 9
     for stack, lid, res in tables:
         p = res["Properties"]
         assert p["SSESpecification"]["SSEEnabled"] is True and p["SSESpecification"]["SSEType"] == "KMS"
         assert p["SSESpecification"]["KMSMasterKeyId"] in refs, lid
-        if lid.startswith("ModelstatsTable"):
+        if lid.startswith(("ModelstatsTable", "BridgestopsTable")):
             assert "PointInTimeRecoverySpecification" not in p, lid
             continue
         assert p["PointInTimeRecoverySpecification"]["PointInTimeRecoveryEnabled"] is True, lid
@@ -308,7 +311,7 @@ def test_ttl_on_expiring_tables(synth_matrix):
     ttl = {lid for lid, spec in by_pk.items() if spec and spec["Enabled"]}
     assert {re.match(r"[A-Za-z]+?Table", lid).group(0) for lid in ttl} == {
         "TokensTable", "CallsTable", "SegmentsTable", "RiskTable",
-        "ModelstatsTable"}
+        "ModelstatsTable", "BridgestopsTable"}
     for lid in ttl:
         assert by_pk[lid]["AttributeName"] == "expires_at"
 
@@ -500,13 +503,17 @@ def test_only_443_open_to_the_internet(synth_matrix):
 
 def test_backend_lambdas_have_no_api_permissions(synth_matrix):
     """auth_service, bank_tools, level0_tools: no resource policy at all (IAM-invoked only). The
-    model-failover poller's one permission is its schedule's (EventBridge, that rule only)."""
+    model-failover poller's one permission is its schedule's, and with Fargate the stop-record
+    Lambda's is its ECS task-event rule's (EventBridge, that rule only)."""
     perms = [r["Properties"] for _, _, r in synth_matrix.resources("AWS::Lambda::Permission")]
     schedule = [p for p in perms if p["Principal"] == "events.amazonaws.com"]
-    assert len(schedule) == (1 if synth_matrix.cfg.failover_on else 0)
-    for p in schedule:
-        assert p["FunctionName"]["Fn::GetAtt"][0].startswith("ModelPollerFn")
-        assert p["SourceArn"]["Fn::GetAtt"][0].startswith("ModelPollerSchedule")
+    want = {("ModelPollerFn", "ModelPollerSchedule")} if synth_matrix.cfg.failover_on else set()
+    if not synth_matrix.cfg.is_agentcore:
+        want.add(("BridgeStopMarkerFn", "BridgeStopRule"))
+    assert len(schedule) == len(want)
+    assert {next((fn, rule) for fn, rule in want
+                 if p["FunctionName"]["Fn::GetAtt"][0].startswith(fn)
+                 and p["SourceArn"]["Fn::GetAtt"][0].startswith(rule)) for p in schedule} == want
     perms = [p for p in perms if p not in schedule]
     blob = json.dumps(perms)
     for name in ("AuthService", "BankTools", "Level0Tools"):

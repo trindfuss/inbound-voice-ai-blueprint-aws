@@ -203,6 +203,7 @@
     "HealthCheckPath": "/health",
     "HealthCheckProtocol": "HTTPS",
     "HealthCheckTimeoutSeconds": 5,
+    "HealthyThresholdCount": 2,
     "Matcher": {
      "HttpCode": "200"
     },
@@ -709,6 +710,563 @@
    },
    "Type": "AWS::Logs::LogGroup",
    "UpdateReplacePolicy": "Delete"
+  },
+  "BridgeStopMarkerDlqF3BD956B": {
+   "DeletionPolicy": "Delete",
+   "Properties": {
+    "KmsMasterKeyId": {
+     "Fn::ImportValue": "OwlBankData:ExportsOutputFnGetAttDataKey17AFBB84ArnCE2A1BC6"
+    },
+    "MessageRetentionPeriod": 1209600,
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "confidential"
+     },
+     {
+      "Key": "owner",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "dev"
+     }
+    ]
+   },
+   "Type": "AWS::SQS::Queue",
+   "UpdateReplacePolicy": "Delete"
+  },
+  "BridgeStopMarkerDlqPolicy5ED8A259": {
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": "sqs:*",
+       "Condition": {
+        "Bool": {
+         "aws:SecureTransport": "false"
+        }
+       },
+       "Effect": "Deny",
+       "Principal": {
+        "AWS": "*"
+       },
+       "Resource": {
+        "Fn::GetAtt": [
+         "BridgeStopMarkerDlqF3BD956B",
+         "Arn"
+        ]
+       }
+      },
+      {
+       "Action": "sqs:SendMessage",
+       "Condition": {
+        "ArnEquals": {
+         "aws:SourceArn": {
+          "Fn::GetAtt": [
+           "BridgeStopRule022E3BA2",
+           "Arn"
+          ]
+         }
+        }
+       },
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "events.amazonaws.com"
+       },
+       "Resource": {
+        "Fn::GetAtt": [
+         "BridgeStopMarkerDlqF3BD956B",
+         "Arn"
+        ]
+       },
+       "Sid": "AllowEventRuleOwlBankBridgeBridgeStopRule60A045D1"
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "Queues": [
+     {
+      "Ref": "BridgeStopMarkerDlqF3BD956B"
+     }
+    ]
+   },
+   "Type": "AWS::SQS::QueuePolicy"
+  },
+  "BridgeStopMarkerErrorsAlarm05ED53F3": {
+   "Properties": {
+    "AlarmActions": [
+     {
+      "Fn::ImportValue": "OwlBankData:ExportsOutputRefAlarmTopicD01E77F99DF7FB73"
+     }
+    ],
+    "AlarmDescription": "bridge_stop_marker failed to write a stop record (Lambda retries it; a write that keeps failing ends in the dead-letter queue). Check its logs",
+    "ComparisonOperator": "GreaterThanThreshold",
+    "Dimensions": [
+     {
+      "Name": "FunctionName",
+      "Value": {
+       "Ref": "BridgeStopMarkerFnAE75195E"
+      }
+     }
+    ],
+    "EvaluationPeriods": 1,
+    "MetricName": "Errors",
+    "Namespace": "AWS/Lambda",
+    "Period": 300,
+    "Statistic": "Sum",
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "confidential"
+     },
+     {
+      "Key": "owner",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "dev"
+     }
+    ],
+    "Threshold": 0,
+    "TreatMissingData": "notBreaching"
+   },
+   "Type": "AWS::CloudWatch::Alarm"
+  },
+  "BridgeStopMarkerFailedAlarm0128162A": {
+   "Properties": {
+    "AlarmActions": [
+     {
+      "Fn::ImportValue": "OwlBankData:ExportsOutputRefAlarmTopicD01E77F99DF7FB73"
+     }
+    ],
+    "AlarmDescription": "A bridge stop event reached the dead-letter queue: a task's stop record was not written, so its calls are handed over only at SIGTERM. Check the bridge_stop_marker logs, then read and delete the queue's messages",
+    "ComparisonOperator": "GreaterThanThreshold",
+    "Dimensions": [
+     {
+      "Name": "QueueName",
+      "Value": {
+       "Fn::GetAtt": [
+        "BridgeStopMarkerDlqF3BD956B",
+        "QueueName"
+       ]
+      }
+     }
+    ],
+    "EvaluationPeriods": 1,
+    "MetricName": "ApproximateNumberOfMessagesVisible",
+    "Namespace": "AWS/SQS",
+    "Period": 300,
+    "Statistic": "Maximum",
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "confidential"
+     },
+     {
+      "Key": "owner",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "dev"
+     }
+    ],
+    "Threshold": 0,
+    "TreatMissingData": "notBreaching"
+   },
+   "Type": "AWS::CloudWatch::Alarm"
+  },
+  "BridgeStopMarkerFnAE75195E": {
+   "DependsOn": [
+    "BridgeStopMarkerRoleDefaultPolicyAEEF6065",
+    "BridgeStopMarkerRoleABEC30AD"
+   ],
+   "Properties": {
+    "Architectures": [
+     "arm64"
+    ],
+    "Code": {
+     "S3Bucket": "cdk-hnb659fds-assets-111111111111-us-east-1",
+     "S3Key": "<asset-hash>.zip"
+    },
+    "DeadLetterConfig": {
+     "TargetArn": {
+      "Fn::GetAtt": [
+       "BridgeStopMarkerDlqF3BD956B",
+       "Arn"
+      ]
+     }
+    },
+    "Environment": {
+     "Variables": {
+      "OWLBANK_LOG_LEVEL": "INFO",
+      "OWLBANK_TABLE_BRIDGESTOPS": "owlbank-dev-bridgestops"
+     }
+    },
+    "Handler": "lambdas.bridge_stop_marker.handler.handler",
+    "LoggingConfig": {
+     "ApplicationLogLevel": "INFO",
+     "LogFormat": "JSON",
+     "LogGroup": {
+      "Ref": "BridgeStopMarkerLogsF1C36DB9"
+     },
+     "SystemLogLevel": "INFO"
+    },
+    "MemorySize": 128,
+    "Role": {
+     "Fn::GetAtt": [
+      "BridgeStopMarkerRoleABEC30AD",
+      "Arn"
+     ]
+    },
+    "Runtime": "python3.12",
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "confidential"
+     },
+     {
+      "Key": "owner",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "dev"
+     }
+    ],
+    "Timeout": 10,
+    "TracingConfig": {
+     "Mode": "Active"
+    }
+   },
+   "Type": "AWS::Lambda::Function"
+  },
+  "BridgeStopMarkerFnEventInvokeConfigC7D41C5A": {
+   "Properties": {
+    "FunctionName": {
+     "Ref": "BridgeStopMarkerFnAE75195E"
+    },
+    "MaximumEventAgeInSeconds": 600,
+    "MaximumRetryAttempts": 2,
+    "Qualifier": "$LATEST"
+   },
+   "Type": "AWS::Lambda::EventInvokeConfig"
+  },
+  "BridgeStopMarkerLogsF1C36DB9": {
+   "DeletionPolicy": "Delete",
+   "Properties": {
+    "KmsKeyId": {
+     "Fn::ImportValue": "OwlBankData:ExportsOutputFnGetAttDataKey17AFBB84ArnCE2A1BC6"
+    },
+    "LogGroupName": "/owlbank/lambda/bridge_stop_marker",
+    "RetentionInDays": 30,
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "confidential"
+     },
+     {
+      "Key": "owner",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "dev"
+     }
+    ]
+   },
+   "Type": "AWS::Logs::LogGroup",
+   "UpdateReplacePolicy": "Delete"
+  },
+  "BridgeStopMarkerRoleABEC30AD": {
+   "Properties": {
+    "AssumeRolePolicyDocument": {
+     "Statement": [
+      {
+       "Action": "sts:AssumeRole",
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "lambda.amazonaws.com"
+       }
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "Description": "OwlBank bridge_stop_marker Lambda (least privilege)",
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "confidential"
+     },
+     {
+      "Key": "owner",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "dev"
+     }
+    ]
+   },
+   "Type": "AWS::IAM::Role"
+  },
+  "BridgeStopMarkerRoleDefaultPolicyAEEF6065": {
+   "Properties": {
+    "PolicyDocument": {
+     "Statement": [
+      {
+       "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+       ],
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "BridgeStopMarkerLogsF1C36DB9",
+         "Arn"
+        ]
+       },
+       "Sid": "WriteOwnLogs"
+      },
+      {
+       "Action": "sqs:SendMessage",
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::GetAtt": [
+         "BridgeStopMarkerDlqF3BD956B",
+         "Arn"
+        ]
+       }
+      },
+      {
+       "Action": [
+        "xray:PutTraceSegments",
+        "xray:PutTelemetryRecords"
+       ],
+       "Effect": "Allow",
+       "Resource": "*"
+      },
+      {
+       "Action": "dynamodb:PutItem",
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::Join": [
+         "",
+         [
+          "arn:",
+          {
+           "Ref": "AWS::Partition"
+          },
+          ":dynamodb:us-east-1:111111111111:table/owlbank-dev-bridgestops"
+         ]
+        ]
+       },
+       "Sid": "BridgeStopsWrite"
+      },
+      {
+       "Action": [
+        "kms:Decrypt",
+        "kms:DescribeKey",
+        "kms:Encrypt",
+        "kms:GenerateDataKey"
+       ],
+       "Condition": {
+        "StringEquals": {
+         "kms:ViaService": "dynamodb.us-east-1.amazonaws.com"
+        }
+       },
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::ImportValue": "OwlBankData:ExportsOutputFnGetAttDataKey17AFBB84ArnCE2A1BC6"
+       },
+       "Sid": "BridgeStopsKmsViaDynamoDB"
+      },
+      {
+       "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey"
+       ],
+       "Condition": {
+        "StringEquals": {
+         "kms:ViaService": "sqs.us-east-1.amazonaws.com"
+        }
+       },
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::ImportValue": "OwlBankData:ExportsOutputFnGetAttDataKey17AFBB84ArnCE2A1BC6"
+       },
+       "Sid": "DeadLetterKmsViaSqs"
+      }
+     ],
+     "Version": "2012-10-17"
+    },
+    "PolicyName": "BridgeStopMarkerRoleDefaultPolicyAEEF6065",
+    "Roles": [
+     {
+      "Ref": "BridgeStopMarkerRoleABEC30AD"
+     }
+    ]
+   },
+   "Type": "AWS::IAM::Policy"
+  },
+  "BridgeStopRule022E3BA2": {
+   "Properties": {
+    "Description": "ECS decided to stop a bridge task: write its stop record (bridge_stop_marker)",
+    "EventPattern": {
+     "detail": {
+      "clusterArn": [
+       {
+        "Fn::GetAtt": [
+         "ClusterEB0386A7",
+         "Arn"
+        ]
+       }
+      ],
+      "desiredStatus": [
+       "STOPPED"
+      ],
+      "group": [
+       {
+        "Fn::Join": [
+         "",
+         [
+          "service:",
+          {
+           "Fn::GetAtt": [
+            "ServiceD69D759B",
+            "Name"
+           ]
+          }
+         ]
+        ]
+       }
+      ]
+     },
+     "detail-type": [
+      "ECS Task State Change"
+     ],
+     "source": [
+      "aws.ecs"
+     ]
+    },
+    "Name": "owlbank-dev-bridge-stops",
+    "State": "ENABLED",
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "confidential"
+     },
+     {
+      "Key": "owner",
+      "Value": "unassigned"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "dev"
+     }
+    ],
+    "Targets": [
+     {
+      "Arn": {
+       "Fn::GetAtt": [
+        "BridgeStopMarkerFnAE75195E",
+        "Arn"
+       ]
+      },
+      "DeadLetterConfig": {
+       "Arn": {
+        "Fn::GetAtt": [
+         "BridgeStopMarkerDlqF3BD956B",
+         "Arn"
+        ]
+       }
+      },
+      "Id": "Target0",
+      "RetryPolicy": {
+       "MaximumEventAgeInSeconds": 600,
+       "MaximumRetryAttempts": 185
+      }
+     }
+    ]
+   },
+   "Type": "AWS::Events::Rule"
+  },
+  "BridgeStopRuleAllowEventRuleOwlBankBridgeBridgeStopMarkerFn77BF917903C2E085": {
+   "Properties": {
+    "Action": "lambda:InvokeFunction",
+    "FunctionName": {
+     "Fn::GetAtt": [
+      "BridgeStopMarkerFnAE75195E",
+      "Arn"
+     ]
+    },
+    "Principal": "events.amazonaws.com",
+    "SourceArn": {
+     "Fn::GetAtt": [
+      "BridgeStopRule022E3BA2",
+      "Arn"
+     ]
+    }
+   },
+   "Type": "AWS::Lambda::Permission"
   },
   "CloudFront5xxAlarm3A35E27D": {
    "Properties": {
@@ -1433,6 +1991,16 @@
         }
        },
        {
+        "Name": "BRIDGE_TARGET_GROUP_ARN",
+        "Value": {
+         "Ref": "AlbHttpBridgeGroupD23C850D"
+        }
+       },
+       {
+        "Name": "BRIDGE_DRAIN_S",
+        "Value": "300"
+       },
+       {
         "Name": "TWILIO_VOICE_PUBLIC_DOMAIN",
         "Value": {
          "Fn::GetAtt": [
@@ -1440,6 +2008,10 @@
           "DomainName"
          ]
         }
+       },
+       {
+        "Name": "OWLBANK_TABLE_BRIDGESTOPS",
+        "Value": "owlbank-dev-bridgestops"
        }
       ],
       "Essential": true,
@@ -1528,10 +2100,11 @@
          ]
         }
        }
-      ]
+      ],
+      "StopTimeout": 120
      }
     ],
-    "Cpu": "512",
+    "Cpu": "1024",
     "ExecutionRoleArn": {
      "Fn::GetAtt": [
       "TaskDefExecutionRoleB4775C97",
@@ -1539,7 +2112,7 @@
      ]
     },
     "Family": "OwlBankBridgeTaskDefE50E8D60",
-    "Memory": "1024",
+    "Memory": "2048",
     "NetworkMode": "awsvpc",
     "RequiresCompatibilities": [
      "FARGATE"
@@ -1985,6 +2558,29 @@
         "Fn::ImportValue": "OwlBankData:ExportsOutputFnGetAttDataKey17AFBB84ArnCE2A1BC6"
        },
        "Sid": "StrandsMemoryCmk"
+      },
+      {
+       "Action": "elasticloadbalancing:DescribeTargetHealth",
+       "Effect": "Allow",
+       "Resource": "*",
+       "Sid": "DescribeOwnTargetHealth"
+      },
+      {
+       "Action": "dynamodb:GetItem",
+       "Effect": "Allow",
+       "Resource": {
+        "Fn::Join": [
+         "",
+         [
+          "arn:",
+          {
+           "Ref": "AWS::Partition"
+          },
+          ":dynamodb:us-east-1:111111111111:table/owlbank-dev-bridgestops"
+         ]
+        ]
+       },
+       "Sid": "BridgeStopsReadOwnRecord"
       }
      ],
      "Version": "2012-10-17"

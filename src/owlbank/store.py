@@ -722,11 +722,13 @@ class DynamoStore:
 
     def __init__(self, table_names: Mapping[str, str], *, resource: Any | None = None,
                  region_name: str | None = None, required: Iterable[str] | None = None,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep, client_config: Any | None = None) -> None:
         """``required``: the logical tables that must have a physical name (default: every
         Data-stack table in :data:`SCHEMAS`). A component that uses a few tables (the admin
         API) names them; using a table with no physical name then raises :class:`StoreError`.
-        ``sleep``: the wait before re-sending ``UnprocessedKeys`` (tests pass a recorder)."""
+        ``sleep``: the wait before re-sending ``UnprocessedKeys`` (tests pass a recorder).
+        ``client_config``: a botocore ``Config`` for the resource built on first use (the bridge
+        sizes its connection pool to its I/O threads)."""
         required = set(SCHEMAS) if required is None else set(required)
         unknown = (required | set(table_names)) - set(ALL_SCHEMAS)
         if unknown:
@@ -739,11 +741,14 @@ class DynamoStore:
         self._region = region_name
         self._handles: dict[str, Any] = {}
         self._sleep = sleep
+        self._client_config = client_config
 
     @classmethod
-    def from_settings(cls, settings: Any, *, resource: Any | None = None) -> DynamoStore:
+    def from_settings(cls, settings: Any, *, resource: Any | None = None,
+                      client_config: Any | None = None) -> DynamoStore:
         """Build from :class:`owlbank.config.Settings`."""
-        return cls(settings.tables, resource=resource, region_name=settings.aws_region)
+        return cls(settings.tables, resource=resource, region_name=settings.aws_region,
+                   client_config=client_config)
 
     def _table(self, table: str) -> Any:
         _schema(table)
@@ -757,7 +762,7 @@ class DynamoStore:
         if self._resource is None:
             import boto3
 
-            self._resource = boto3.resource("dynamodb", region_name=self._region)
+            self._resource = boto3.resource("dynamodb", region_name=self._region, config=self._client_config)
         return self._resource
 
     @staticmethod

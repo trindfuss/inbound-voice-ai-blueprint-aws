@@ -29,7 +29,9 @@ formatter). Pattern classes only, no phrase list: E.164 numbers (``+*******1234`
 or more digits, token-like strings (a run of 20 or more base64url characters that is not an
 identifier such as ``AUTH_LEVEL_INSUFFICIENT`` or ``ProvisionedThroughputExceeded``),
 Authorization and Basic/Bearer header values, and URL query strings. Twilio SIDs (two capitals
-and 32 hex digits) and UUIDs are kept: they are identifiers, and they are what you search on.
+and 32 hex digits), UUIDs and ECS task IDs written as ``task/<32 lowercase hex>`` are kept: they
+are identifiers, and they are what you search on. A bare 32-hex run is masked, because a Twilio
+auth token has that shape; the ``task/`` prefix is what tells a task ID apart.
 It is deterministic and idempotent (scrubbing twice equals once). **Limit:** it is
 pattern-based and cannot recognise free-form personal data (a name, an address, a spoken
 sentence). That is why no message text is logged at all.
@@ -99,6 +101,9 @@ _log = logging.getLogger("owlbank.obs")
 # --------------------------------------------------------------------------- scrubber
 
 _SID = r"\b[A-Z]{2}[0-9a-f]{32}\b"
+# An ECS task ID with its ``task/`` prefix. Bounded by the token class on both sides, so it never
+# keeps part of a longer run (a 33rd hex digit, or ``-secret`` after it, leaves the run to ``tok``).
+_TASK = r"(?<![A-Za-z0-9_-])task/[0-9a-f]{32}(?![A-Za-z0-9_-])"
 _UUID = r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
 _AUTH = (r"(?P<ahead>(?i:\b(?:proxy-)?authorization)[\"']?\s*[:=]\s*[\"']?)"
          r"(?:(?i:basic|bearer|digest)\s+)?[^\s\"',;}]+")
@@ -116,7 +121,7 @@ _TOKEN = r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{20,}"  # noqa: S105 (a scrubbing rege
 _DIGITS = r"\d{6,}"
 
 _PATTERN = re.compile("|".join(f"(?P<{n}>{p})" for n, p in (
-    ("sid", _SID), ("uuid", _UUID), ("auth", _AUTH), ("scheme", _SCHEME), ("url", _URL),
+    ("sid", _SID), ("uuid", _UUID), ("task", _TASK), ("auth", _AUTH), ("scheme", _SCHEME), ("url", _URL),
     ("qs", _QS), ("email", _EMAIL), ("nanp", _NANP), ("phone", _PHONE), ("tok", _TOKEN), ("digits", _DIGITS))))
 
 #: A run that is a code name rather than a secret: snake or kebab case, CamelCase, CONSTANT_CASE.
@@ -131,7 +136,7 @@ def _mask_phone(text: str) -> str:
 
 def _replace(m: re.Match[str]) -> str:
     kind = m.lastgroup
-    if kind in ("sid", "uuid"):
+    if kind in ("sid", "uuid", "task"):
         return m.group(0)
     if kind == "auth":
         return m.group("ahead") + "[redacted]"

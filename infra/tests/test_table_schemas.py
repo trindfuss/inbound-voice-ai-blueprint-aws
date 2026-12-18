@@ -69,6 +69,8 @@ def test_synthesized_tables_match_create_table_kwargs(synth_default, store):
     cdk = _cdk_tables(synth_default)
     # Model failover is on with the default list: modelstats is built too.
     assert synth_default.cfg.failover_on
+    # bridgestops has no store schema (test_bridge_stops_infra checks its table).
+    cdk.pop("bridgestops")
     assert set(cdk) == set(store.SCHEMAS) | set(store.FAILOVER_SCHEMAS)
     for name in (*store.SCHEMAS, *store.FAILOVER_SCHEMAS):
         want = store.create_table_kwargs(name, "physical")
@@ -88,10 +90,12 @@ def test_lambda_and_bridge_env_name_every_table(synth_default, store):
     """DynamoStore needs every logical table's physical name. The model-failover poller and the
     human-leg conversation sweep are the exceptions: they use one table each (``modelstats``,
     ``calls``; ``DynamoStore(..., required=(<that one>,))``) and are given only that name
-    (test_model_failover_infra, test_human_leg_infra)."""
+    (test_model_failover_infra, test_human_leg_infra). So is the bridge's stop-record Lambda, which
+    uses no store and gets only the ``bridgestops`` name (test_bridge_stops_infra)."""
     want = {f"OWLBANK_TABLE_{n.upper()}" for n in store.SCHEMAS}
     for _, lid, res in synth_default.resources("AWS::Lambda::Function"):
-        if res["Properties"]["Handler"].startswith(("lambdas.model_poller.", "lambdas.conversation_sweep.")):
+        if res["Properties"]["Handler"].startswith(("lambdas.model_poller.", "lambdas.conversation_sweep.",
+                                                        "lambdas.bridge_stop_marker.")):
             continue
         env = res["Properties"].get("Environment", {}).get("Variables", {})
         assert want <= set(env), lid

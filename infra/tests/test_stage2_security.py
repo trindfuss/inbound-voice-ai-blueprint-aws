@@ -31,6 +31,8 @@ import test_aws_defaults as cp11
 from conftest import MATRIX
 from test_bridge_agentcore import ADDED_SIDS, LOG_SIDS
 
+from owlbank_infra.bridge_stack import FARGATE_ONLY_SIDS
+
 ACCOUNT, REGION = "111111111111", "us-east-1"
 BRIDGE, COMPUTE = "OwlBankBridge", "OwlBankCompute"
 RUNTIME = "AWS::BedrockAgentCore::Runtime"
@@ -182,9 +184,14 @@ def test_lambdas_reachable_only_through_the_api_stage_behind_its_waf(synth_matri
     assert any(f'"Ref": "{api_lid}"' in a and f'"Ref": "{stage_lid}"' in a for a in arns), arns
     for stack, lid, r in synth_matrix.resources("AWS::Lambda::Permission"):
         p = r["Properties"]
-        if p["Principal"] == "events.amazonaws.com":  # the model-failover poller's schedule only
+        if p["Principal"] == "events.amazonaws.com":
+            # The model-failover poller's schedule, and with Fargate the bridge's ECS task-event rule.
+            source = p["SourceArn"]["Fn::GetAtt"][0]
+            if source.startswith("BridgeStopRule"):
+                assert not synth_matrix.cfg.is_agentcore and stack == "OwlBankBridge", (stack, lid)
+                continue
             assert synth_matrix.cfg.failover_on and lid.startswith("ModelPollerSchedule"), (stack, lid)
-            assert p["SourceArn"]["Fn::GetAtt"][0].startswith("ModelPollerSchedule"), (stack, lid)
+            assert source.startswith("ModelPollerSchedule"), (stack, lid)
             continue
         assert p["Principal"] == "apigateway.amazonaws.com", (stack, lid)
         assert stack == api_stack and f'"Ref": "{api_lid}"' in json.dumps(p["SourceArn"]), (stack, lid)
@@ -264,7 +271,8 @@ def test_execution_role_is_the_fargate_task_role_plus_the_additions(ac, fargate)
     and besides it only the Agent stack's Gateway role trusts AgentCore."""
     name = ac.cfg.bridge_task_role_name
     mine = {st["Sid"]: st for role, st in _attached(ac) if role == name}
-    theirs = {st["Sid"]: st for role, st in _attached(fargate) if role == name}
+    theirs = {st["Sid"]: st for role, st in _attached(fargate)
+              if role == name and st["Sid"] not in FARGATE_ONLY_SIDS}
     assert {s: mine.get(s) for s in theirs} == theirs
     assert set(mine) - set(theirs) == ADDED_SIDS | LOG_SIDS
     props = _role_props(ac, name)

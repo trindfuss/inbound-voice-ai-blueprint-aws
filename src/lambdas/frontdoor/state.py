@@ -3,7 +3,7 @@
 Stored in the ``calls`` table under ``call_sid = "<CallSid>#session"`` (the ``#``
 keeps it apart from the ``CallState`` item and its ``#v<n>`` claims). Same TTL as the
 call. It holds the front door's own flow state (``lookup``, the factor ``flow`` in
-progress, step-up and reconnect counters, a known Orchestrator ``conversation_id``, whether the
+progress, step-up, reconnect and relocation counters, a known Orchestrator ``conversation_id``, whether the
 auth service was asked to prepare the welcome offer).
 The bridge contract (``pending_result``, ``interrupted_utterance``, ``sealed_token``,
 ``pending_tool``, ``language``, ``level``) lives in ``CallState``.
@@ -54,6 +54,9 @@ class Session:
     ended_at: int | None = None
     conversation_id: str | None = None  # Orchestrator conversation, if a handoff named it
     stream_reconnects: int = 0  # agentcore: silent reconnects after the 60-minute cap (<= 4)
+    #: Silent reconnects after a stopping bridge task handed the call back (``relocate``, <= 3).
+    #: Items stored before this field existed read as 0 (dataclass default in :func:`load`).
+    relocations: int = 0
     flow_seq: int = 0  # flows started on this call; the current flow's ``flow["seq"]``
     #: The auth service's ``prepare_welcome`` was started on this call (once
     #: per call, whether or not the invoke was accepted).

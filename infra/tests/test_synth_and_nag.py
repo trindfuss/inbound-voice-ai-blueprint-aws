@@ -1,7 +1,8 @@
 """Synth works offline, cdk-nag (AwsSolutions) runs and reports no unacknowledged errors.
 
 The synth, lookup and nag checks run over ``synth_matrix`` (conftest ``MATRIX``): the four Fargate
-context sets (``s3PublicAccessBlockMode=account`` among them) and ``agentcore`` x {vpc, public}
+context sets (``s3PublicAccessBlockMode=account`` among them), the Fargate autoscaling variant
+(``bridgeMaxTasks`` set) and ``agentcore`` x {vpc, public}
 x {dev, prod-with-ack}.
 """
 

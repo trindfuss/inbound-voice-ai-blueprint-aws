@@ -33,12 +33,12 @@ def synth_error(tmp_path_factory):
 
 def _lambdas(synth):
     """Lambda functions of the app handlers: the six, the model-failover poller when on, the
-    human-leg conversation sweep when on, and the recap writer when on (not CDK's
-    custom-resource Lambdas)."""
+    human-leg conversation sweep when on, the recap writer when on, and with Fargate the bridge's
+    stop-record Lambda (not CDK's custom-resource Lambdas)."""
     out = [r["Properties"] for _, _, r in synth.resources("AWS::Lambda::Function")
            if r["Properties"].get("Handler", "").startswith("lambdas.")]
     assert len(out) == 6 + (1 if synth.cfg.failover_on else 0) + (1 if synth.cfg.human_leg_conversation_on else 0) \
-        + (1 if synth.cfg.recap_writer_on else 0)
+        + (1 if synth.cfg.recap_writer_on else 0) + (0 if synth.cfg.is_agentcore else 1)
     return out
 
 

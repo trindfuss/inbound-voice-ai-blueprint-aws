@@ -17,7 +17,7 @@ from aws_cdk import aws_sns as sns
 from aws_cdk import aws_sns_subscriptions as subs
 from constructs import Construct
 
-from . import call_observability, model_failover
+from . import bridge_stops, call_observability, model_failover
 from .config import InfraConfig
 from .contract import NUMERIC_KEYS, TABLES, TTL_ATTRIBUTE
 from .nag import ack
@@ -274,6 +274,10 @@ class DataStack(Stack):
         # when on. Not in self.tables: only the bridge and the poller name it, by its fixed name.
         self.failover_table: ddb.Table = model_failover.build_table(
             self, cfg, self.key, Alarms(self, self.alarm_topic, cfg))
+        # The bridge's stop records, in either hosting; with Fargate, the key also serves the stop
+        # rule's dead-letter queue. Not in self.tables: only the Bridge stack names it, by its fixed name.
+        self.bridge_stops_table: ddb.Table = bridge_stops.build_table(self, cfg, self.key)
+        bridge_stops.allow_dead_letter_key(self, cfg, self.key)
 
         # Call observability: optionally Transaction Search, only when on. The traces log
         # group's key (TracesKey) lives in OwlBankBridge with the group, so nothing is exported.

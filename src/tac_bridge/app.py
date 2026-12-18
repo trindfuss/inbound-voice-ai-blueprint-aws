@@ -74,6 +74,27 @@
   hosting-specific line is ``agentcore``'s ``ws_signature_check``. ``startup_complete`` is logged
   once per process (uvicorn runs the app's lifespan once), when start-up is done and the server is
   about to accept sockets; ``scripts/bench/call_latency.py`` classifies cold connects by it.
+  Before the start-up hooks, the lifespan sizes the loop's default thread pool
+  (:mod:`tac_bridge.threads`), which carries every model stream, tool call and Memory write. After
+  them, and before ``startup_complete``, it runs one full collection and freezes what survives
+  (:mod:`tac_bridge.startup_gc`), so later full collections skip start-up's long-lived objects.
+
+* **Before close** (:func:`register_before_close`, :func:`run_before_close`): hooks that must run
+  while the relay sockets are still open at a planned stop. uvicorn closes every WebSocket (1012)
+  in ``Server.shutdown`` before the lifespan shutdown starts, so these run from
+  :class:`tac_bridge.serve.DrainingServer` ahead of that, under one time budget, and log one
+  ``before_close`` line (counts, duration, outcome; no text). On Fargate
+  :func:`build_app_from_env` registers ``Bridge.relocate_all``, which hands every open call back to
+  the front door; AgentCore registers nothing (the Runtime owns its sessions' lifetime).
+  Behind the load balancer that SIGTERM comes only after the drain has closed the sockets, so on
+  Fargate under ECS (``ECS_CONTAINER_METADATA_URI_V4`` and ``OWLBANK_TABLE_BRIDGESTOPS`` set) a
+  :mod:`tac_bridge.stop_watch` watch, started and stopped with the lifespan, reads this task's
+  stop record (written from ECS's task state-change event) every 10 s, marks the bridge stopping
+  when it appears, runs the same hand-over once this task's target is draining, and again every
+  few seconds until shutdown, each pass only once another target in the bridge's target group is
+  healthy (:mod:`tac_bridge.peer_check`) and ending :data:`tac_bridge.bridge.DRAIN_MARGIN_S`
+  before the drain does (``BRIDGE_DRAIN_S``, the target group's deregistration delay, counted from
+  the record's stop decision); the before-close hook stays as the backstop and checks nothing.
 
 Run: ``python -m tac_bridge.serve`` (TLS on Fargate), or locally
 ``uvicorn --factory tac_bridge.app:build_app_from_env --host 0.0.0.0 --port 8080``.
@@ -87,6 +108,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import os
 import time
 from collections import OrderedDict
@@ -117,9 +139,12 @@ from tac_bridge.hosting import (  # noqa: E402
     load_twilio_secrets,
 )
 from tac_bridge.speaker_events import is_speaker_frame, parse_speaker_event, shape_of  # noqa: E402
+from tac_bridge.startup_gc import freeze_startup_objects  # noqa: E402
+from tac_bridge.threads import configured_io_threads, install_io_executor  # noqa: E402
 
 if TYPE_CHECKING:
     from tac_bridge.agent_client_strands import ModelEntry, StrandsAgentClient, StrandsSettings
+    from tac_bridge.stop_watch import TaskStopWatch
 
 log = logging.getLogger(__name__)
 
@@ -552,19 +577,21 @@ def build_app(tac: Any, voice_channel: Any, bridge: Bridge, *, public_domain: st
 
 def _lifespan(on_shutdown: Sequence[Callable[[], Awaitable[Any]]], *, hosting: Hosting,
               on_startup: Sequence[Callable[[], Awaitable[Any]]] = ()) -> Any:
-    """The app's lifespan: at start-up, run ``on_startup`` in order, best effort, then the
-    ``startup_complete`` line (all other start-up work is done before the app is built, and uvicorn
-    starts listening right after the lifespan starts); on shutdown, run ``on_shutdown`` in order,
-    best effort."""
+    """The app's lifespan: at start-up, install the thread pool, run ``on_startup`` in order, best
+    effort, freeze the surviving objects, then the ``startup_complete`` line (all other start-up
+    work is done before the app is built, and uvicorn starts listening right after the lifespan
+    starts); on shutdown, run ``on_shutdown`` in order, best effort."""
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        install_io_executor(asyncio.get_running_loop(), configured_io_threads())
         for hook in on_startup:
             try:
                 await hook()
             except Exception as exc:  # noqa: BLE001 - a background loop never stops the bridge
                 obs.log_caught(log, "startup hook failed", exc, operation="startup",
                                decision="ignored_best_effort")
+        freeze_startup_objects()
         obs.emit(log, logging.INFO, STARTUP_COMPLETE_EVENT, hosting=hosting)
         yield
         for hook in on_shutdown:
@@ -584,6 +611,171 @@ async def _run_best_effort(hooks: Sequence[Callable[[], Awaitable[Any]]], operat
         except Exception as exc:  # noqa: BLE001 - best effort
             obs.log_caught(log, f"{operation} hook failed", exc, operation=operation,
                            decision="ignored_best_effort")
+
+
+#: A hook run before uvicorn closes the sockets: it gets a ``time.monotonic()`` deadline.
+BeforeCloseHook = Callable[[float], Awaitable[object]]
+#: The process's before-close hooks, in registration order (one app per process).
+_before_close: list[BeforeCloseHook] = []
+BEFORE_CLOSE_EVENT = "before_close"
+
+
+def register_before_close(hook: BeforeCloseHook) -> None:
+    """Run ``hook(deadline)`` at a planned stop, while the relay sockets are still open."""
+    _before_close.append(hook)
+
+
+def before_close_hooks() -> tuple[BeforeCloseHook, ...]:
+    return tuple(_before_close)
+
+
+def reset_before_close() -> None:
+    """Forget every registered hook (tests build many apps in one process)."""
+    _before_close.clear()
+
+
+async def run_before_close(budget_s: float) -> None:
+    """Run every registered hook concurrently, each given the same deadline ``budget_s`` from now,
+    and wait at most ``budget_s`` for them (then they are cancelled). Never raises: a hook's error
+    is logged with its class and stack only, and the outcome goes on one ``before_close`` line
+    (``hooks``, ``failed``, ``duration_ms``, ``outcome`` ``ok`` | ``error`` | ``timeout`` | ``none``)."""
+    hooks = before_close_hooks()
+    if not hooks:
+        obs.emit(log, logging.INFO, BEFORE_CLOSE_EVENT, hooks=0, failed=0, duration_ms=0, outcome="none")
+        return
+    started = time.monotonic()
+    deadline = started + budget_s
+    outcome = "ok"
+    failed = 0
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(*(hook(deadline) for hook in hooks), return_exceptions=True), timeout=budget_s)
+    except TimeoutError:
+        outcome = "timeout"
+    except Exception as exc:  # noqa: BLE001 - a hook that fails before awaiting; the stop goes on
+        outcome, failed = "error", 1
+        obs.log_caught(log, "before_close hook failed", exc, operation="before_close",
+                       decision="ignored_best_effort")
+    else:
+        for result in results:
+            if isinstance(result, BaseException):
+                failed += 1
+                obs.log_caught(log, "before_close hook failed", result, operation="before_close",
+                               decision="ignored_best_effort")
+        if failed:
+            outcome = "error"
+    obs.emit(log, logging.INFO if outcome == "ok" else logging.WARNING, BEFORE_CLOSE_EVENT,
+             hooks=len(hooks), failed=failed, duration_ms=round((time.monotonic() - started) * 1000),
+             outcome=outcome)
+
+
+def register_stop_handover(bridge: Bridge, hosting: Hosting) -> bool:
+    """On Fargate, register ``bridge.relocate_all`` to run before the sockets close; True if it was.
+    AgentCore registers nothing: the Runtime, not a task stop, ends its sessions."""
+    if hosting != "fargate":
+        return False
+    register_before_close(bridge.relocate_all)
+    return True
+
+
+#: Set by ECS in every Fargate container: the task metadata endpoint (v4), read for the task ID.
+TASK_METADATA_ENV = "ECS_CONTAINER_METADATA_URI_V4"
+#: Set by the Bridge stack on Fargate: the table holding each stopping task's stop record.
+STOP_TABLE_ENV = "OWLBANK_TABLE_BRIDGESTOPS"
+#: Set by the Bridge stack on Fargate: the target group's deregistration delay in whole seconds.
+DRAIN_ENV = "BRIDGE_DRAIN_S"
+DRAIN_UNKNOWN_EVENT = "stop_watch_drain_unknown"
+STOP_WATCH_OFF_EVENT = "stop_watch_not_configured"
+
+
+def drain_s_from_env(env: Mapping[str, str]) -> int | None:
+    """``BRIDGE_DRAIN_S`` as whole seconds (0 or more), or None after one WARNING
+    (``stop_watch_drain_unknown``, ``reason`` ``missing`` or ``invalid``; never the value) when it is
+    absent or not such a number: the hand-over passes then keep their own budget."""
+    raw = env.get(DRAIN_ENV)
+    if raw is None or not raw.strip():
+        obs.emit(log, logging.WARNING, DRAIN_UNKNOWN_EVENT, reason="missing")
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        value = -1
+    if value < 0:
+        obs.emit(log, logging.WARNING, DRAIN_UNKNOWN_EVENT, reason="invalid")
+        return None
+    return value
+
+
+def drain_end_of(now: float, stopping_at_epoch: float, drain_s: int,
+                 now_epoch: float) -> tuple[float | None, str | None]:
+    """The drain's end as a ``time.monotonic()`` value, from the stop record's decision time
+    (wall-clock ``stopping_at_epoch``), with ``now`` and ``now_epoch`` the monotonic and wall clocks
+    read at the same moment: ``(drain_end, None)``, or ``(None, reason)`` when it is
+    unknown: ``no_stop_time`` for a non-finite decision time, ``stale_record`` for a decision more
+    than ``drain_s`` in the past. The drain starts at or after the decision, so this errs early."""
+    if not math.isfinite(stopping_at_epoch):
+        return None, "no_stop_time"
+    left = stopping_at_epoch + drain_s - now_epoch
+    if left < 0:
+        return None, "stale_record"
+    return now + left, None
+
+
+def stop_watch_from_env(env: Mapping[str, str], hosting: Hosting, bridge: Bridge) -> TaskStopWatch | None:
+    """On Fargate under ECS, a :class:`tac_bridge.stop_watch.TaskStopWatch` that reads this task's
+    stop record (:class:`tac_bridge.stop_watch.DynamoStopRead` on ``OWLBANK_TABLE_BRIDGESTOPS``,
+    the task ID from the metadata endpoint) and, when it appears, gives the bridge the drain's end
+    (:func:`drain_end_of`, ``BRIDGE_DRAIN_S`` read here once), starts the hand-over
+    (``bridge.relocate_all``, the SIGTERM hand-over's budget, fresh for each pass but ending before
+    the drain does) once this task's target is draining, and repeats it every ``retry_s`` until
+    shutdown. None in AgentCore, in tests and in local runs (no metadata endpoint), and without the
+    table (one WARNING, ``stop_watch_not_configured``, when the metadata endpoint is there). Each
+    pass first checks that another target in the bridge's target group is healthy and, early in
+    the drain, that this task's own target is draining (:mod:`tac_bridge.peer_check`); a pass that
+    defers, or one with nothing pending whose check fails the gate while new sessions go at once
+    (``bridge.handover_open``), pauses that at-once hand-over (``bridge.pause_handover``) until a
+    pass hands over again. That gate also decides when the first pass starts.
+
+    With ``BRIDGE_DRAIN_S`` known, a record whose time is unreadable or older than the drain leaves
+    the drain end unknown (``stop_watch_drain_unknown``, ``reason`` ``no_stop_time`` or
+    ``stale_record``; the passes keep their own budget)."""
+    url = env.get(TASK_METADATA_ENV)
+    if hosting != "fargate" or not url:
+        return None
+    table = env.get(STOP_TABLE_ENV)
+    if not table:
+        obs.emit(log, logging.WARNING, STOP_WATCH_OFF_EVENT, reason="missing_table")
+        return None
+    # serve.py holds the budget and imports this module lazily, so a lazy import here has no cycle.
+    from tac_bridge.peer_check import peer_gate_from_env  # noqa: PLC0415
+    from tac_bridge.serve import RELOCATE_BUDGET_S  # noqa: PLC0415
+    from tac_bridge.stop_watch import DynamoStopRead, TaskStopWatch  # noqa: PLC0415
+
+    drain_s = drain_s_from_env(env)
+
+    def stop_seen(seen_at: float, stopping_at_epoch: float) -> None:
+        if drain_s is None:
+            bridge.mark_stopping(None)  # already warned at start-up
+            return
+        # The monotonic and wall clocks read together: the record's time converts exactly.
+        drain_end, reason = drain_end_of(time.monotonic(), stopping_at_epoch, drain_s, time.time())
+        if reason is not None:
+            obs.emit(log, logging.WARNING, DRAIN_UNKNOWN_EVENT, reason=reason)
+        bridge.mark_stopping(drain_end)
+
+    async def hand_over(*, repeat: bool) -> int:
+        deadline = bridge.stop_pass_deadline(RELOCATE_BUDGET_S)
+        result = await bridge.relocate_all(deadline, trigger="stop_record", repeat=repeat)
+        return result.remaining
+
+    def is_open() -> bool:
+        # During the stop signal's run nothing can close the hand-over: no check is worth making.
+        return bridge.handover_open() and not bridge.stop_signal_running()
+
+    gate = peer_gate_from_env(env, url, hand_over, pending=bridge.relocate_remaining,
+                              on_defer=bridge.pause_handover, is_open=is_open)
+    read = DynamoStopRead(table, url, region_name=env.get("AWS_REGION") or None)
+    return TaskStopWatch(gate, read_stop=read, on_stop_seen=stop_seen, start_gate=gate.wait_to_start)
 
 
 async def _relay_session(websocket: WebSocket, voice_channel: Any, bridge: Bridge, *,
@@ -949,11 +1141,15 @@ def build_app_from_env(env: Mapping[str, str] | None = None) -> FastAPI:
     pool.shutdown(wait=False)
 
     import boto3  # noqa: PLC0415
+    from botocore.config import Config  # noqa: PLC0415
 
     settings = Settings.from_env(env)
-    sealer = KmsSealer(boto3.client("kms", region_name=settings.aws_region),
+    # The I/O threads unseal, read and write the store and redact at once: one pooled connection
+    # each, not botocore's 10 (threads past the tenth would open a connection and throw it away).
+    pooled = Config(max_pool_connections=configured_io_threads())
+    sealer = KmsSealer(boto3.client("kms", region_name=settings.aws_region, config=pooled),
                        settings.token_kms_key or env["OWLBANK_TOKEN_KMS_KEY"])
-    store = DynamoStore.from_settings(settings)
+    store = DynamoStore.from_settings(settings, client_config=pooled)
     tac_config = TACConfig.from_env()
     if not tac_config.conversation_configuration_id:
         raise RuntimeError("Orchestrator mode is required")
@@ -986,7 +1182,8 @@ def build_app_from_env(env: Mapping[str, str] | None = None) -> FastAPI:
         on_shutdown.insert(0, failover.stop)  # the final flush before the agent closes
         if hosting == "agentcore":
             on_call_end.append(failover.call_ended)
-    pii = PiiGuard.for_policy(ComprehendPiiRedactor(make_comprehend_client(settings.aws_region)), policy)
+    pii = PiiGuard.for_policy(ComprehendPiiRedactor(make_comprehend_client(
+        settings.aws_region, max_pool_connections=configured_io_threads())), policy)
     if trace_redactor is not None:
         trace_redactor.attach(pii)  # traceContent=redacted: the transcripts' redaction
     if telemetry is not None:
@@ -1024,5 +1221,12 @@ def build_app_from_env(env: Mapping[str, str] | None = None) -> FastAPI:
         bridge.enable_tracing(telemetry.tracer,
                               flush=(lambda: provider.force_flush(3000)) if trace_redactor is not None else None,
                               retain=trace_redactor.retain if trace_redactor is not None else None)
-    return build_app(tac, voice_channel, bridge, on_shutdown=on_shutdown, hosting=hosting,
-                     on_startup=on_startup, on_call_end=on_call_end)
+    register_stop_handover(bridge, hosting)  # the SIGTERM backstop
+    stop_watch = stop_watch_from_env(env, hosting, bridge)
+    if stop_watch is not None:
+        on_startup.append(stop_watch.start)
+        on_shutdown.insert(0, stop_watch.stop)
+    app = build_app(tac, voice_channel, bridge, on_shutdown=on_shutdown, hosting=hosting,
+                    on_startup=on_startup, on_call_end=on_call_end)
+    app.state.stop_watch = stop_watch
+    return app

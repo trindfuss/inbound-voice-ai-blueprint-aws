@@ -36,6 +36,7 @@ from hypothesis import strategies as st
 from test_synth_and_nag import _nag_report
 
 from owlbank_infra.app_builder import build_app
+from owlbank_infra.bridge_stack import FARGATE_ONLY_SIDS
 from owlbank_infra.config import ConfigError, from_context
 from owlbank_infra.image_stack import BridgeImageStack
 from owlbank_infra.nag import ACKS
@@ -238,7 +239,7 @@ def test_retained_fixed_name_resources_stay_with_their_logical_ids(ac, fargate):
         and ("Name" in r["Properties"] or "LogGroupName" in r["Properties"])}
     if ac.stage == "prod":
         assert {r["Properties"]["LogGroupName"] for r in fixed_name_retained.values()} == {
-            "/owlbank/ecs/tac-bridge", "aws-waf-logs-owlbank-prod-alb"}
+            "/owlbank/ecs/tac-bridge", "aws-waf-logs-owlbank-prod-alb", "/owlbank/lambda/bridge_stop_marker"}
     else:
         assert [r["Properties"]["Name"] for r in fixed_name_retained.values()] == [
             "owlbank/dev/bridge/origin-verify"]
@@ -275,7 +276,8 @@ def test_execution_role_is_the_task_role_plus_the_runtime_additions(ac, fargate)
     cfg = _cfg(ac)
     lid = _role_lid(ac, BRIDGE, cfg.bridge_task_role_name)
     mine = _statements(ac, BRIDGE, lid)
-    theirs = _statements(fargate, BRIDGE, _role_lid(fargate, BRIDGE, cfg.bridge_task_role_name))
+    theirs = [s for s in _statements(fargate, BRIDGE, _role_lid(fargate, BRIDGE, cfg.bridge_task_role_name))
+              if s["Sid"] not in FARGATE_ONLY_SIDS]
     by_sid = {s["Sid"]: s for s in mine}
     assert len(by_sid) == len(mine), "every statement has its own Sid"
     for st_ in theirs:
@@ -353,9 +355,9 @@ def test_nothing_open_to_the_internet_but_https_egress(ac):
                 if r["Properties"].get("CidrIp") == "0.0.0.0/0" or r["Properties"].get("CidrIpv6") == "::/0"]
 
 
-def test_policy_bearing_types_are_the_fargate_ones_without_the_bucket_policy(ac):
+def test_policy_bearing_types_are_the_fargate_ones_without_the_bucket_or_queue_policy(ac):
     found = {t for _, _, t, _ in cp11._statements_typed(ac)}
-    assert found == cp11.POLICY_BEARING_TYPES - {"AWS::S3::BucketPolicy"}, found
+    assert found == cp11.POLICY_BEARING_TYPES - {"AWS::S3::BucketPolicy", "AWS::SQS::QueuePolicy"}, found
 
 
 def test_no_s3_bucket_in_any_template(ac):

@@ -486,6 +486,11 @@ def twilio_values(draw: st.DrawFn) -> dict[str, dict[str, str]]:
             for name in ps.WRITABLE}
 
 
+#: A time the output prints (a log line's timestamp, the previous password's expiry): it holds no value,
+#: but a generated value of digits can share a gram with it.
+LOG_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{3}Z| UTC)")
+
+
 @pytest.fixture
 def capture_all(caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[str]) -> Iterator[Any]:
     caplog.set_level(logging.DEBUG)
@@ -494,7 +499,7 @@ def capture_all(caplog: pytest.LogCaptureFixture, capsys: pytest.CaptureFixture[
         cap = capsys.readouterr()
         text = f"{cap.out}\n{cap.err}\n{text_of(caplog.records)}"
         caplog.clear()
-        return text
+        return LOG_TIME.sub("<ts>", text)
 
     yield collect
 

@@ -261,20 +261,20 @@ def test_reload_restores_the_newest_agent_state_and_resumes():
     assert "toolResult" in m.calls[0].messages[-1]["content"][0]
 
 
-def test_library_bug_unpatched_manager_restores_stale_interrupt_state():
-    """Documents the bedrock-agentcore 1.24.1 bug the subclass fixes: with batched writes the
-    library restores the OLDEST agent-state snapshot of a flush (``payload[0]``), so a rebuilt agent
-    is not interrupted and can't take the tool result. If this test fails, the library has fixed
-    the bug: re-check ``_NewestStateSessionManager.read_agent`` before removing it."""
+def test_unpatched_library_manager_also_restores_the_newest_interrupt_state():
+    """The library reads the newest agent-state snapshot of a batched flush (its last blob), as
+    ``_NewestStateSessionManager.read_agent`` does, so a rebuilt agent is still interrupted and
+    takes the tool result. If this test fails, the library reads a stale snapshot again and the
+    override is what keeps hand-offs resumable."""
     data = FakeMemoryData()
     _interrupted_session(data, cls=AgentCoreMemorySessionManager)
     assert data.newest_agent_state(SID)["_internal_state"]["interrupt_state"]["activated"] is True
-    client = make_memory_client(FakeModel(), data, cls=AgentCoreMemorySessionManager)
+    m = FakeModel([text_msg("paid")])
+    client = make_memory_client(m, data, cls=AgentCoreMemorySessionManager)
     run(client.begin_session(SID, history="reload"))
-    assert agent_of(client)._interrupt_state.activated is False  # stale: the bug
-    with pytest.raises(AgentError) as e:
-        run(say(client, results=[ToolResult("t1", {"ok": True})]))
-    assert e.value.code == "unknown_tool_use"
+    assert agent_of(client)._interrupt_state.activated is True
+    out = run(say(client, results=[ToolResult("t1", {"ok": True})]))
+    assert out[0] == TextDelta("paid")
 
 
 # --------------------------------------------------------------------------- unknown tool use recovery

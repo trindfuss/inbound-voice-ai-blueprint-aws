@@ -21,6 +21,7 @@ each grant names exactly that ARN.
 
 from __future__ import annotations
 
+import functools
 import shutil
 from collections.abc import Callable
 from pathlib import Path
@@ -34,6 +35,7 @@ from aws_cdk import aws_logs as logs
 from aws_cdk import aws_scheduler as scheduler
 from aws_cdk import aws_secretsmanager as sm
 from aws_cdk import aws_sns as sns
+from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
 from . import call_observability, model_failover
@@ -75,8 +77,13 @@ BUNDLED_SCRIPTS = ("__init__.py", "hash_tool.py")
 NAMED_FUNCTIONS = ("bank_tools", "level0_tools")
 
 
+@functools.cache
 def stage_lambda_source() -> Path:
-    """Copy ``src`` (minus the bridge) plus the bundled data files into build/lambda-src.
+    """Copy ``src`` (minus the bridge) plus the bundled data files into build/lambda-src, once per
+    process. Every stack that packages the directory calls this first, whatever the order the app
+    builds them in: CDK caches an asset by its source path, not its contents, so the first stack to
+    package the directory fixes what every stack ships, and a directory left by an earlier synth
+    must never be packaged as it is.
 
     Layout at the bundle root (``/var/task``): ``owlbank/``, ``lambdas/``, ``scripts/``
     (``hash_tool`` only), ``data/``.
@@ -705,11 +712,14 @@ def lambda_function(scope: Stack, cid: str, *, cfg: InfraConfig, handler: str, c
                     log_group_name: str, description: str, timeout_s: int, memory_mb: int,
                     role_name: str | None = None, function_name: str | None = None,
                     retry_attempts: int | None = None,
-                    pii_detect: bool = False) -> tuple[lambda_.Function, logs.LogGroup]:
+                    pii_detect: bool = False, max_event_age: Duration | None = None,
+                    dead_letter_queue: sqs.IQueue | None = None) -> tuple[lambda_.Function, logs.LogGroup]:
     """One OwlBank Lambda: its CMK-encrypted log group ``<cid>Logs``, its own role ``<cid>Role``
     (writes to that log group only) and the function ``<cid>Fn`` (Python 3.12 on arm64, X-Ray,
     JSON logs). ``pii_detect``: the role's ``Resource::*`` reason also names Comprehend's PII
-    detection (granted by the caller)."""
+    detection (granted by the caller). ``max_event_age`` and ``dead_letter_queue`` set the async
+    invocation's event age and where an event goes once its retries are spent (the caller grants
+    the queue's key)."""
     log_group = log_group_fn(scope, f"{cid}Logs", cfg=cfg, key=key, name=log_group_name)
     role = iam.Role(scope, f"{cid}Role",
                     role_name=role_name,
@@ -733,6 +743,8 @@ def lambda_function(scope: Stack, cid: str, *, cfg: InfraConfig, handler: str, c
         timeout=Duration.seconds(timeout_s),
         memory_size=memory_mb,
         retry_attempts=retry_attempts,
+        max_event_age=max_event_age,
+        dead_letter_queue=dead_letter_queue,
         environment=env,
         tracing=lambda_.Tracing.ACTIVE,
         # Structured JSON logs. The app's own records show up as top-level keys next

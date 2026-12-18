@@ -128,7 +128,7 @@ def test_emf_dimensions_bounded(name, unit, kind, points):
 @settings(deadline=None)
 @given(extra=st.lists(st.text(min_size=1, max_size=15), min_size=1, max_size=3))
 def test_dimension_config_bounded(extra):
-    assume(set(extra) - {"tool_name"})
+    assume(set(extra) - ex.ALLOWED_EXTRA_DIMENSIONS)
     with pytest.raises(ValueError):
         ex.EmfStdoutMetricExporter("ns", service="s", environment="e", allowed_dimensions=extra)
 

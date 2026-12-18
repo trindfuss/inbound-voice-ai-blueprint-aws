@@ -149,7 +149,8 @@
        "relay_failures": 0,
        "stepups": 0,
        "stream_reconnects": 0,
-       "welcome_requested": false
+       "welcome_requested": false,
+       "relocations": 0
       }
      }
     },

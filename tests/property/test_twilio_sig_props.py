@@ -37,7 +37,9 @@ def urls(draw: st.DrawFn) -> str:
 
 params_strategy = st.dictionaries(st.text(min_size=1, max_size=15), st.text(max_size=30),
                                   max_size=8)
-tokens = st.text(min_size=1, max_size=40)
+# No NUL: HMAC pads a short key with zero bytes, so "k" and "k\x00" sign alike. Twilio auth tokens are
+# 32 hex characters and never hold one.
+tokens = st.text(st.characters(codec="utf-8", exclude_characters="\x00"), min_size=1, max_size=40)
 any_char = st.characters(codec="utf-8")
 
 

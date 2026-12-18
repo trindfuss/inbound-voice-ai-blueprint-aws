@@ -239,6 +239,14 @@ class SilenceWatch:
         self.counting = False
         self._update()
 
+    def resume(self) -> None:
+        """Undo a :meth:`disarm` that had stopped a counting wait: count the same wait again, from
+        its start (time already waited still counts). The caller of :meth:`disarm` decides whether
+        the wait is still the right one (no caller input since)."""
+        self.epoch += 1
+        self.counting = True
+        self._update()
+
     def _within_grace(self, now: float) -> bool:
         return (self.repeat_at is not None and self.repeats > 0
                 and 0.0 <= now - self.repeat_at <= self.repeat_grace_ms / 1000.0)

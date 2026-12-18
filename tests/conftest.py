@@ -1,4 +1,5 @@
-"""Keep global logging state (root level, handlers, pinned library levels) from leaking across tests.
+"""Keep global logging state (root level, handlers, pinned library levels) from leaking across tests,
+and the garbage collector unfrozen.
 
 ``owlbank.obs.configure_logging`` changes process-wide logging on purpose (production calls it once at
 start-up); a test that calls it, directly or through ``build_app_from_env``, must not change the
@@ -7,6 +8,7 @@ levels later tests see.
 
 from __future__ import annotations
 
+import gc
 import logging
 import secrets
 
@@ -14,6 +16,14 @@ import pytest
 
 from owlbank import obs
 from tests import leakscan
+
+
+@pytest.fixture(autouse=True)
+def _unfreeze_gc():
+    """The bridge's lifespan freezes the objects alive at start-up (``gc.freeze``), once per process
+    in production; a test that runs it must not leave the worker's later tests with a frozen heap."""
+    yield
+    gc.unfreeze()
 
 
 @pytest.fixture(autouse=True)

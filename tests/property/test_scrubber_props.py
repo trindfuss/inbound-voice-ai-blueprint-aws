@@ -1,6 +1,7 @@
 """The log scrubber. For any text containing a phone number, a run of six or more
 digits, a token-like string, an Authorization/Basic value or a URL query, none of those survives;
-and scrubbing twice equals scrubbing once (idempotence), for any text at all."""
+an ECS task ID written as ``task/<32 lowercase hex>`` is kept while a bare 32-hex run is not; and
+scrubbing twice equals scrubbing once (idempotence), for any text at all."""
 
 from __future__ import annotations
 
@@ -105,6 +106,67 @@ def test_scrubbing_is_idempotent_and_deterministic_for_any_text(text: str) -> No
 def test_idempotent_on_adversarial_fragments(text: str) -> None:
     once = scrub(text)
     assert scrub(once) == once
+
+
+# --------------------------------------------------------------------------- ECS task IDs
+
+task_hex = st.from_regex(r"[0-9a-f]{32}", fullmatch=True)
+# Neither the 32 lowercase hex of a task ID nor a run that merely starts with one.
+wrong_task_runs = st.one_of(
+    st.from_regex(r"[0-9a-f]{31}", fullmatch=True),
+    st.from_regex(r"[0-9a-f]{33,40}", fullmatch=True),
+    task_hex.filter(lambda h: any(c.isalpha() for c in h)).map(str.upper),
+)
+# A context a log line puts a task ID in: prose, a JSON value, a key=value pair, a path.
+TASK_CONTEXTS = st.sampled_from(["{a} {v} {b}", '{{"task_id": "{v}", "note": "{a}"}}', "{a} task_id={v}, {b}",
+                                 "{a} bridge/bridge/{v} {b}", "{v}"])
+
+
+@CASES
+@given(FILLER, task_hex, FILLER, TASK_CONTEXTS)
+def test_a_task_id_written_as_task_slash_id_is_kept(a: str, hexid: str, b: str, context: str) -> None:
+    value = f"task/{hexid}"
+    text = context.format(a=a, v=value, b=b)
+    out = scrub(text)
+    assert value in out
+    assert out == scrub(out)
+
+
+@CASES
+@given(FILLER, task_hex, FILLER, TASK_CONTEXTS)
+def test_a_bare_32_hex_run_is_still_masked(a: str, hexid: str, b: str, context: str) -> None:
+    out = scrub(context.format(a=a, v=hexid, b=b))
+    assert hexid not in out
+    assert out == scrub(out)
+
+
+@CASES
+@given(FILLER, wrong_task_runs, FILLER, TASK_CONTEXTS)
+def test_task_slash_followed_by_anything_but_32_lowercase_hex_is_masked(a: str, run: str, b: str,
+                                                                        context: str) -> None:
+    out = scrub(context.format(a=a, v=f"task/{run}", b=b))
+    assert run not in out
+    assert out == scrub(out)
+
+
+@CASES
+@given(FILLER, task_hex, tokens, st.sampled_from(["-", "_", "x", "A", "0"]))
+def test_a_task_id_inside_a_longer_run_does_not_keep_the_run(a: str, hexid: str, token: str, joint: str) -> None:
+    """Glued to more token characters on either side, the task ID is not kept and the token is masked."""
+    for text in (f"{a} task/{hexid}{joint}{token}", f"{a} {token}{joint}task/{hexid}"):
+        out = scrub(text)
+        assert token not in out
+        assert out == scrub(out)
+
+
+@settings(max_examples=300, deadline=None)
+@given(st.lists(st.one_of(st.sampled_from(["task/", "task", "/", "-", "_", " ", "a", "F", "0", "\"", ":",
+                                           "[token]", "?", "="]),
+                          task_hex, task_hex.map(lambda h: "task/" + h)), max_size=12).map("".join))
+def test_idempotent_on_task_id_fragments(text: str) -> None:
+    once = scrub(text)
+    assert scrub(once) == once
+    assert scrub(text) == once
 
 
 def test_twilio_sids_uuids_and_identifiers_are_kept() -> None:

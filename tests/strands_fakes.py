@@ -378,6 +378,8 @@ class FakeMemoryData:
     the call's keyword arguments and returns one (or ``None`` to let the call through).
     ``ops`` records ``(operation, sessionId)``; ``on_op`` (if set) is called before each."""
 
+    meta = _Meta()  # the library's MemoryClient logs each client's region when it is built
+
     def __init__(self) -> None:
         self.events: list[dict[str, Any]] = []
         self.ops: list[tuple[str, str]] = []
@@ -477,6 +479,8 @@ def content_of(message: dict[str, Any]) -> dict[str, Any]:
 
 class _NullClient:
     """The control-plane client the session manager creates but never calls here."""
+
+    meta = _Meta()
 
     def __getattr__(self, name: str) -> Any:
         raise AssertionError(f"unexpected control-plane call {name}")

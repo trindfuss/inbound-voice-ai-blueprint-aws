@@ -33,7 +33,8 @@ PREFIX = "OwlBank"
 #: message.
 CONTEXT_KEYS: tuple[str, ...] = (
     "accountId", "region", "stage", "domainName", "certificateArn", "developerPhone",
-    "testNumbers", "bridgeDesiredCount", "resolverModelId", "twilioOutputs",
+    "testNumbers", "bridgeDesiredCount", "bridgeMaxTasks", "bridgeScaleCpuTarget", "bridgeCpu",
+    "resolverModelId", "twilioOutputs",
     # The agent's model list; ``modelId`` is read only to refuse it.
     "modelIds", "modelParams", "failoverTest", "modelFailover", "modelId",
     # Removed in favour of modelParams; read only to refuse them.

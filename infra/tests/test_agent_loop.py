@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 from conftest import _synth
+from owlbank_infra.bridge_stack import FARGATE_ONLY_SIDS
 from owlbank_infra.config import ConfigError, InfraConfig, from_context
 from owlbank_infra.grants import STRANDS_MEMORY_ACTIONS
 from test_synth_and_nag import _nag_report
@@ -30,7 +31,7 @@ STRANDS_SIDS = {"StrandsInvokeModelProfile", "StrandsInvokeModelViaProfile",
 #: The task role's full statement set: bank_tools, the token key, its tables, Comprehend, the loop.
 #: ``CatalogScan``: the catalog reload's one Scan of the catalog table.
 TASK_ROLE_SIDS = {"InvokeBankTools", "TokenUnseal", "TablesRead", "TablesReadWrite", "CatalogScan",
-                  "TablesKmsViaDynamoDB", "DetectPiiForRedaction", *STRANDS_SIDS}
+                  "TablesKmsViaDynamoDB", "DetectPiiForRedaction", *STRANDS_SIDS, *FARGATE_ONLY_SIDS}
 AGENT_ENV = {"OWLBANK_MODELS", "OWLBANK_GATEWAY_URL", "OWLBANK_MEMORY_ID"}
 #: The single-model variables ``OWLBANK_MODELS`` replaced: never set any more.
 SINGLE_MODEL_ENV = {"OWLBANK_MODEL_ID", "OWLBANK_MAX_TOKENS", "OWLBANK_THINKING",

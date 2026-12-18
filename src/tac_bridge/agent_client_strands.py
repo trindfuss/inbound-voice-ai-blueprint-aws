@@ -90,6 +90,7 @@ from typing import Any, Literal, Protocol
 from bedrock_agentcore.memory.integrations.strands import session_manager as _acm
 from bedrock_agentcore.memory.integrations.strands.config import AgentCoreMemoryConfig
 from bedrock_agentcore.memory.integrations.strands.session_manager import AgentCoreMemorySessionManager
+from botocore.config import Config as BotocoreConfig
 from strands import Agent, tool
 from strands.agent.conversation_manager import SlidingWindowConversationManager
 from strands.hooks import (
@@ -101,6 +102,7 @@ from strands.hooks import (
     HookRegistry,
 )
 from strands.models import BedrockModel, CacheConfig
+from strands.models.bedrock import DEFAULT_READ_TIMEOUT as BEDROCK_READ_TIMEOUT_S
 from strands.models.model import Model
 from strands.telemetry.metrics import EventLoopMetrics, MetricsClient
 from strands.types.exceptions import (
@@ -155,6 +157,7 @@ from .agent_client import (
     strip_silent,
 )
 from .guarded_model import PRODUCERS_KEY, GuardedModel, check_test_delay, record_reasoning
+from .threads import io_threads
 
 log = logging.getLogger(__name__)
 
@@ -366,7 +369,14 @@ def default_model_factory(settings: StrandsSettings) -> Model:
     if entry.prompt_caching:
         tools_ttl: bool | str = "1h" if settings.prompt_cache_ttl == "1h" else True
         kwargs["cache_config"] = CacheConfig(strategy="anthropic", tools_ttl=tools_ttl)
-    return BedrockModel(region_name=settings.region, **kwargs)
+    return BedrockModel(region_name=settings.region, boto_client_config=bedrock_client_config(), **kwargs)
+
+
+def bedrock_client_config() -> BotocoreConfig:
+    """The Bedrock model's client config: one pooled connection per I/O thread (each reply streams
+    on one), and Strands' own read timeout, which ``BedrockModel`` sets only when it is given no
+    config (it adds its user agent to a given one)."""
+    return BotocoreConfig(max_pool_connections=io_threads(), read_timeout=BEDROCK_READ_TIMEOUT_S)
 
 
 def system_blocks(base: str | None, suffix: str | None, *, caching: bool,
@@ -527,16 +537,17 @@ class HistoryUnavailable(SessionException):
 class _NewestStateSessionManager(AgentCoreMemorySessionManager):
     """``AgentCoreMemorySessionManager`` with the fixes this client needs.
 
-    **Depends on internals of the exactly pinned ``bedrock-agentcore==1.24.1``** (the event layout of
+    **Depends on internals of the exactly pinned ``bedrock-agentcore==1.30.0``** (the event layout of
     ``_flush_agent_states_only``, the metadata keys, ``memory_client.list_events``, the
-    ``_flush_messages`` hook and ``read_session`` being the only read in ``__init__``). The tests run
-    the unpatched class against the same fake Memory to prove each fix is still needed, and a round
-    trip proves the restore, so a version bump that changes any of this fails the suite.
+    ``_flush_messages(include_protected=...)`` hook and ``read_session`` being the only read in
+    ``__init__``). The tests run the unpatched class against the same fake Memory to prove each fix
+    is still needed, and a round trip proves the restore, so a version bump that changes any of
+    this fails the suite.
 
     * ``read_agent`` restores the **newest** agent-state snapshot. With ``batch_size > 1`` the
-      library packs every buffered snapshot of a flush into one event, oldest first, and reads
-      ``payload[0]``: a stale interrupt state (``activated`` False) that can't be resumed. The newest
-      event comes first from ``ListEvents``; its newest snapshot is the last blob.
+      library packs every buffered snapshot of a flush into one event, oldest first; the newest
+      event comes first from ``ListEvents`` and its newest snapshot is the last blob. The library
+      reads the last blob too; the override is kept for the two points below.
     * ``read_agent`` and ``list_messages`` **raise** :class:`HistoryUnavailable` when the read fails
       (the library logs and returns ``None`` / ``[]``, which would continue with an empty history).
     * ``fresh=True`` (history ``new``): ``read_session`` returns "no session" without a
@@ -614,9 +625,9 @@ class _NewestStateSessionManager(AgentCoreMemorySessionManager):
             if self._last_timestamp is None or newest > self._last_timestamp:
                 self._last_timestamp = newest
 
-    def _flush_messages(self) -> list[dict[str, Any]]:
+    def _flush_messages(self, include_protected: bool = True) -> list[dict[str, Any]]:
         try:
-            out = super()._flush_messages()
+            out = super()._flush_messages(include_protected=include_protected)
         except BaseException as exc:
             self.flush_error = exc
             raise
@@ -685,13 +696,19 @@ def _meta_equals(key: str, value: str) -> Any:
 
 
 class _SharedBotoClients:
-    """A stand-in for the ``boto3.Session`` the session manager takes: one client per service for
-    the whole process, created on first use under a lock (a boto3 session isn't thread-safe; the
-    clients are, and agents are built in worker threads)."""
+    """A stand-in for the ``boto3.Session`` the session manager takes: one session and one client
+    per service for the whole process, created on first use under a lock (a boto3 session isn't
+    thread-safe; the clients are, and agents are built in worker threads).
+
+    The first request for a service fixes its client, whatever config later requests pass (the
+    library's ``MemoryClient`` and the session manager each ask for both clients on every build).
+    Each client keeps one pooled connection per I/O thread, merged into the config it is built
+    with, so the pool size holds whichever request comes first."""
 
     def __init__(self, region: str, session_factory: Callable[[], Any] | None = None) -> None:
         self.region_name = region
         self._session_factory = session_factory
+        self._session: Any = None
         self._lock = threading.Lock()
         self._clients: dict[str, Any] = {}
 
@@ -699,14 +716,23 @@ class _SharedBotoClients:
         with self._lock:
             c = self._clients.get(service)
             if c is None:
-                if self._session_factory is None:
-                    import boto3  # noqa: PLC0415 - only when a call is first built
+                if self._session is None:
+                    if self._session_factory is None:
+                        import boto3  # noqa: PLC0415 - only when a call is first built
 
-                    self._session_factory = lambda: boto3.Session(region_name=self.region_name)
-                c = self._session_factory().client(service, region_name=region_name or self.region_name,
-                                                   config=config)
+                        self._session_factory = lambda: boto3.Session(region_name=self.region_name)
+                    self._session = self._session_factory()
+                pool = BotocoreConfig(max_pool_connections=io_threads())
+                c = self._session.client(service, region_name=region_name or self.region_name,
+                                         config=pool if config is None else config.merge(pool))
                 self._clients[service] = c
             return c
+
+
+#: The user agent the session manager gives its Memory clients when it is passed no client config.
+MEMORY_USER_AGENT = "strands-agents"
+#: The Memory control-plane and data-plane services, in the order the library builds them.
+MEMORY_SERVICES = ("bedrock-agentcore-control", "bedrock-agentcore")
 
 
 class MemorySessionManagerFactory:
@@ -730,15 +756,12 @@ class MemorySessionManagerFactory:
 
     def prewarm(self) -> None:
         """Pay the Memory clients' first-use cost now, not on a call's first turn (the first
-        ``MemoryClient`` built in a process takes about 4 s cold): one throwaway library
-        ``MemoryClient`` (what every session manager builds first) and the shared data-plane and
-        control-plane clients, with the configuration the session manager asks for. No AWS call
-        (building a boto3 client is local)."""
-        from botocore.config import Config as BotocoreConfig  # noqa: PLC0415
-
-        _acm.MemoryClient(region_name=self.region)
-        config = BotocoreConfig(user_agent_extra="strands-agents")  # as the session manager's
-        for service in ("bedrock-agentcore-control", "bedrock-agentcore"):
+        clients built in a process take seconds cold): the shared data-plane and control-plane
+        clients, with the configuration the session manager asks for. Every session manager then
+        gets these two from the shared stand-in and builds nothing. No AWS call (building a boto3
+        client is local)."""
+        config = BotocoreConfig(user_agent_extra=MEMORY_USER_AGENT)  # as the session manager's
+        for service in MEMORY_SERVICES:
             self._clients.client(service, region_name=self.region, config=config)
 
 

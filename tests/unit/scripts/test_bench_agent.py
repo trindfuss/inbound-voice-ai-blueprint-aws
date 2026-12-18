@@ -657,3 +657,67 @@ def test_run_hop_sends_the_suffix_after_the_cache_point():
 
     asyncio.run(ab.run_hop(Spy(), "bench-x", {"haiku-5-5": "static"}, user_text="hi", results=[], suffix="tail"))
     assert (seen["system_prompts"], seen["system_suffix"]) == ({"haiku-5-5": "static"}, "tail")
+
+
+# ----------------------------------------------------------------------------- start-up parity with the bridge
+
+
+def test_start_agent_builds_and_prewarms_off_the_loop_then_freezes(monkeypatch):
+    """As the bridge starts: the factory (which starts the Gateway client) and the prewarm run in a
+    worker thread, never on the event loop's thread, and the freeze comes after both."""
+    import threading
+
+    order: list[str] = []
+    loop_thread: list[int] = []
+
+    class Agent:
+        def prewarm(self) -> None:
+            order.append(f"prewarm:{threading.get_ident() != loop_thread[0]}")
+
+    def factory(_args):
+        order.append(f"build:{threading.get_ident() != loop_thread[0]}")
+        return Agent(), None, {"backend": "fake"}
+
+    monkeypatch.setattr("tac_bridge.startup_gc.freeze_startup_objects", lambda: order.append("freeze") or 0)
+
+    async def go() -> Any:
+        loop_thread.append(threading.get_ident())
+        return await ab.start_agent(factory, _args())
+
+    made = asyncio.run(go())
+    assert isinstance(made[0], Agent) and made[2] == {"backend": "fake"}
+    assert order == ["build:True", "prewarm:True", "freeze"]
+
+
+def test_main_starts_the_agent_through_start_agent(tmp_path, monkeypatch):
+    seen: list[str] = []
+
+    async def start_agent(factory, args):
+        seen.append("start_agent")
+        return factory(args)
+
+    monkeypatch.setattr(ab, "start_agent", start_agent)
+    monkeypatch.setitem(ab.AGENTS, "strands", lambda _args: (_FakeAgent(), None, {"backend": "strands"}))
+    asyncio.run(ab.main(["--runs", "0", "--out", str(tmp_path)]))
+    assert seen == ["start_agent"]
+
+
+def test_the_prompt_catalog_is_read_once_for_every_scenario(monkeypatch):
+    reads: list[int] = []
+    real_read = Path.read_text
+
+    def read_text(self: Path, *a: Any, **kw: Any) -> str:
+        if self.name == "prompt_catalog.json":
+            reads.append(1)
+        return real_read(self, *a, **kw)
+
+    ab.seed_catalog_doc.cache_clear()
+    ab.seed_catalog.cache_clear()
+    ab._static_prompts.cache_clear()
+    monkeypatch.setattr(Path, "read_text", read_text)
+    first = ab.system_prompts()
+    for _ in range(5):
+        assert ab.system_prompts() == first
+        ab.system_suffix()
+    ab.masking_settings()
+    assert reads == [1]

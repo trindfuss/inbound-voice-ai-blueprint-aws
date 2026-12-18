@@ -8,6 +8,7 @@ Routes (API Gateway REST proxy, all ``POST``, all signed by Twilio and Basic-aut
   connect ConversationRelay, or return an envelope to the AI.
 * ``/voice/connect-action``: the ``<Connect action>`` callback: step-up, deterministic
   tools (``get_balance``), deterministic confirmation, escalation (``<Enqueue>``),
+  a stopping bridge task's ``relocate`` (silent reconnect, at most ``MAX_RELOCATIONS``),
   WebSocket failure.
 * ``/voice/status``: call end: revoke tokens, mark the call ended, journal ``call_end``; in
   ``agentcore``, stop the call's Runtime session once (:mod:`.runtime_sessions`).
@@ -250,6 +251,11 @@ STREAM_LIMIT_ERROR_CODE = "64105"
 STREAM_LIMIT_MIN_AGE_S = 3540
 MAX_STREAM_RECONNECTS = 4
 CloseKind = Literal["stream_limit", "other"]
+#: A stopping bridge task (deploy, scale-in) ends each call's session with ``HandoffData``
+#: ``{"reason": "relocate"}``. The front door reconnects it silently, at most ``MAX_RELOCATIONS``
+#: times per call (a call survives three stops); past that, today's drop path, never a hang-up.
+RELOCATE = "relocate"
+MAX_RELOCATIONS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -3080,7 +3086,15 @@ class FrontDoor:
         if conv and conv != sess.conversation_id:
             sess.conversation_id = conv
             self._save(sess)
-        if ended and handoff is not None:
+        if ended and handoff is not None and handoff.get("reason") == RELOCATE:
+            # Only ``reason`` decides; the rest of HandoffData is not read here. Past the cap the
+            # call skips the hand-off classification (a pending tool can't win) and takes the
+            # drop path below.
+            if sess.relocations < MAX_RELOCATIONS:
+                return self._relocate_reconnect(req, st, sess)
+            obs.emit(log, logging.WARNING, "relocate_cap_reached", call_sid=st.call_sid,
+                     relocations=sess.relocations, decision="drop_path")
+        elif ended and handoff is not None:
             if hangup == NO_INPUT:
                 # The bridge's silence watch hands the call to a human through the usual
                 # escalation path, whatever tool call may still be pending.
@@ -3167,6 +3181,21 @@ class FrontDoor:
         cr = self._relay(req, st, st.language, "", conversation_id=sess.conversation_id)
         obs.emit(log, logging.INFO, "relay_reconnect", call_sid=st.call_sid, reason="stream_limit",
                  stream_reconnects=sess.stream_reconnects, hosting=self.cfg.hosting)
+        return self._render(cr)
+
+    def _relocate_reconnect(self, req: http.TwilioRequest, st: CallState, sess: Session) -> str:
+        """A stopping bridge task handed the call back (``relocate``). Reconnect to the same
+        conversation with a fresh URL and nonce (the load balancer picks a task that is not
+        stopping), an empty greeting and no apology; not a relay failure. The count is saved
+        first, so a reconnect that can't be signed still counts (and takes the apology-then-human
+        path). No URL or nonce is logged."""
+        sess.relocations += 1
+        self._save(sess)
+        self._log_event(st.call_sid, {"type": "handoff", "to": "frontdoor",
+                                      "outcome": "relay_relocate"})
+        cr = self._relay(req, st, st.language, "", conversation_id=sess.conversation_id)
+        obs.emit(log, logging.INFO, "relay_reconnect", call_sid=st.call_sid, reason=RELOCATE,
+                 relocations=sess.relocations, hosting=self.cfg.hosting)
         return self._render(cr)
 
     def _hangup_ended(self, call_sid: str, handoff: Mapping[str, Any], reason: str) -> str:

@@ -14,6 +14,7 @@ import warnings
 
 import pytest
 from conftest import _synth
+from owlbank_infra.bridge_stops import DLQ_KEY_SID
 from test_synth_and_nag import _nag_report
 
 DATA = "OwlBankData"
@@ -77,6 +78,9 @@ def test_cmk_allows_logs_on_the_runtime_log_group_only(case, synth_default, synt
     stage, synth = case
     fargate = synth_fargate_prod if stage == "prod" else synth_default
     on, off = _sids(synth.templates[DATA], "DataKey"), _sids(fargate.templates[DATA], "DataKey")
+    # Fargate's one statement of its own: the bridge stop rule's dead-letter queue.
+    assert set(off) - set(on) == {DLQ_KEY_SID}
+    off.pop(DLQ_KEY_SID)
     assert set(on) - set(off) == {"RuntimeLogsCmk"}
     assert {sid: on[sid] for sid in off} == off  # every existing statement is unchanged
     st = on["RuntimeLogsCmk"]

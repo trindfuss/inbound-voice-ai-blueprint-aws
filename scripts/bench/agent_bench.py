@@ -82,6 +82,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import collections
+import functools
 import inspect
 import json
 import logging
@@ -171,7 +172,7 @@ def masking_settings(model: str = "v2", *, after_ms: int | None = None, tool_aft
     if model not in MASKING_MODELS:
         raise ValueError(f"masking model {model!r}: one of {', '.join(MASKING_MODELS)}")
     policy = policy if policy is not None else json.loads((ROOT / "data" / "policy.json").read_text())
-    catalog = catalog if catalog is not None else json.loads((ROOT / "data" / "prompt_catalog.json").read_text())
+    catalog = catalog if catalog is not None else seed_catalog_doc()
     texts = {e["key"]: e["text"] for e in catalog["entries"] if e["lang"] == "en-US"}
     m = policy.get("masking") or {}
     after = _check_ms("after_ms", after_ms if after_ms is not None else m.get("after_ms", 1500))
@@ -360,20 +361,39 @@ BENCH_TIMEZONE = "America/New_York"  # ``BridgeConfig.timezone``'s default
 BENCH_PROFILE = "name Thomas Doe; accounts: checking (Everyday Checking), savings, credit_card (OwlBank Rewards Card)"
 
 
+@functools.cache
+def seed_catalog_doc() -> dict[str, Any]:
+    """``data/prompt_catalog.json``, read once per process (the bridge reads its catalog once and
+    keeps it, so the bench doesn't add a file read and parse to every scenario). Read only."""
+    doc: dict[str, Any] = json.loads((ROOT / "data" / "prompt_catalog.json").read_text())
+    return doc
+
+
+@functools.cache
+def seed_catalog() -> PromptCatalog:
+    """The seed catalog as the renderer takes it, built (and deep-copied) once per process."""
+    return PromptCatalog.from_dict(seed_catalog_doc())
+
+
 def system_prompt(lang: str = "en-US", model_key: str = agent_prompt.DEFAULT_MODEL_KEY) -> agent_prompt.RenderedPrompt:
     """The bridge's prompt for the verified fictional customer with no memory, rendered by
     :func:`owlbank.agent_prompt.render` from the seed catalog, so the bench sends what callers get
     (the placeholder rule included): the static part and the per-call part."""
-    catalog = PromptCatalog.from_dict(json.loads((ROOT / "data" / "prompt_catalog.json").read_text()))
-    return agent_prompt.render(catalog, model_key, lang, caller=agent_prompt.CallerFacts("Thomas", BENCH_PROFILE, None),
-                               web_block=None)
+    return agent_prompt.render(seed_catalog(), model_key, lang,
+                               caller=agent_prompt.CallerFacts("Thomas", BENCH_PROFILE, None), web_block=None)
 
 
 def system_prompts(model_ids: Sequence[str] = (), lang: str = "en-US") -> dict[str, str]:
     """The static part of :func:`system_prompt` per model key of ``model_ids``, as the bridge
-    sends them (before the cache point); no IDs: the default model key's alone."""
-    keys = dict.fromkeys(agent_prompt.model_key(m) for m in model_ids) or {agent_prompt.DEFAULT_MODEL_KEY: None}
-    return {k: system_prompt(lang, k).static for k in keys}
+    sends them (before the cache point); no IDs: the default model key's alone. Rendered once per
+    set of keys and language, as the bridge caches its static part."""
+    keys = tuple(dict.fromkeys(agent_prompt.model_key(m) for m in model_ids)) or (agent_prompt.DEFAULT_MODEL_KEY,)
+    return dict(_static_prompts(keys, lang))
+
+
+@functools.cache
+def _static_prompts(keys: tuple[str, ...], lang: str) -> tuple[tuple[str, str], ...]:
+    return tuple((k, system_prompt(lang, k).static) for k in keys)
 
 
 def system_suffix(lang: str = "en-US", now: datetime | None = None) -> str:
@@ -605,6 +625,25 @@ AGENTS: dict[str, AgentFactory] = {
 }
 
 
+async def start_agent(factory: AgentFactory, args: argparse.Namespace) -> Any:
+    """Start the agent as the bridge does: built in a worker thread (the Gateway client starts and
+    lists its tools there, off the event loop), then its clients prewarmed in the same thread, then
+    the objects alive after start-up frozen (:mod:`tac_bridge.startup_gc`), so the run's stalls are
+    the ones the bridge would have. Returns what the factory returned."""
+    from tac_bridge.startup_gc import freeze_startup_objects  # noqa: PLC0415
+
+    def build() -> Any:
+        made = factory(args)
+        prewarm = getattr(made[0], "prewarm", None)
+        if prewarm is not None:
+            prewarm()
+        return made
+
+    made = await asyncio.to_thread(build)
+    freeze_startup_objects()
+    return made
+
+
 #: The deployed traces log group (``call_observability.TRACES_LOG_GROUP_NAME``).
 TRACES_LOG_GROUP = "/owlbank/traces/bridge"
 TRACING_STAGE = "dev"
@@ -721,10 +760,13 @@ def _result_for(step: Step, call: ToolCall) -> ToolResult:
 
 async def run_scenario(agent: AgentClient, warm: Warm | None, name: str,
                        steps: list[Step], *, cold: bool, max_hops: int = 6,
-                       session_prefix: str = SESSION_PREFIX, settle_s: float = 3.0) -> dict[str, Any]:
-    sid = session_prefix + secrets.token_hex(14)
+                       session_prefix: str = SESSION_PREFIX, settle_s: float = 3.0,
+                       session_id: str | None = None) -> dict[str, Any]:
+    """One scenario. ``session_id`` continues a session an earlier scenario opened: no warm, no settle,
+    the history so far stays in the agent's session."""
+    sid = session_id or session_prefix + secrets.token_hex(14)
     history: list[dict[str, Any]] = []
-    if warm and not cold:
+    if warm and not cold and session_id is None:
         if inspect.iscoroutinefunction(warm):
             await warm(sid)
         else:
@@ -1132,7 +1174,7 @@ async def main(argv: list[str] | None = None) -> None:
                     masking_overall(ok, mk))
         return
     tracing = start_tracing(args) if args.tracing == "on" else None  # before the client: it reads the providers
-    made = AGENTS[args.agent](args)
+    made = await start_agent(AGENTS[args.agent], args)
     agent, warm = made[0], made[1]
     backend: dict[str, Any] = made[2] if len(made) > 2 else {"backend": args.agent}  # type: ignore[misc]
     # The run's one text release: the client's (the flag, else the synthesized bridge's), resolved

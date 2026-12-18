@@ -314,14 +314,19 @@ class ComprehendPiiRedactor:
         return mask_entities(text, entities, config)
 
 
-def make_comprehend_client(region_name: str | None = None) -> Any:  # pragma: no cover - needs boto3
-    """A Comprehend client with short timeouts and no retries (the caller is waiting)."""
+def make_comprehend_client(region_name: str | None = None, *,
+                           max_pool_connections: int | None = None) -> Any:  # pragma: no cover - needs boto3
+    """A Comprehend client with short timeouts and no retries (the caller is waiting).
+
+    ``max_pool_connections``: the connection pool size, for a caller that redacts from many threads
+    at once (the bridge); botocore's default of 10 otherwise."""
     import boto3  # noqa: PLC0415
     from botocore.config import Config  # noqa: PLC0415
 
+    pool = {} if max_pool_connections is None else {"max_pool_connections": max_pool_connections}
     return boto3.client("comprehend", region_name=region_name, config=Config(
         connect_timeout=COMPREHEND_CONNECT_TIMEOUT_S, read_timeout=COMPREHEND_READ_TIMEOUT_S,
-        retries={"max_attempts": 1}))
+        retries={"max_attempts": 1}, **pool))
 
 
 def luhn_ok(digits: str) -> bool:

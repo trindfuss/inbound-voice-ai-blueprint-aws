@@ -46,7 +46,7 @@ from aws_cdk import aws_wafv2 as waf
 from aws_cdk.region_info import RegionInfo
 from constructs import Construct
 
-from . import call_observability, model_failover
+from . import bridge_stops, call_observability, model_failover
 from .azs import select_runtime_subnets
 from .compute_stack import grant_secret_decrypt, import_secret, table_env
 from .config import InfraConfig
@@ -83,6 +83,16 @@ ALLOWED_PATHS = [(r"^/ws$", ["GET"]), (r"^/webhook$", ["POST"])]
 LARGE_BODY_PATHS = (r"^/webhook$",)
 #: Custom header the CloudFront VPC origin sends and the internal ALB's listener rule requires.
 ORIGIN_VERIFY_HEADER = "X-Origin-Verify"
+#: Container stop timeout (SIGTERM to SIGKILL), the Fargate maximum.
+STOP_TIMEOUT_S = 120
+#: CPU target-tracking cooldowns with ``bridgeMaxTasks`` set.
+SCALE_OUT_COOLDOWN_S = 60
+#: The shortest scale-in cooldown. The policy uses at least the drain time: a removed task stays in the
+#: service's average CPU while it drains, its CPU falling as its calls end, and would pull the average
+#: down into a second scale-in before it has gone.
+SCALE_IN_COOLDOWN_S = 600
+#: Five-minute periods the scaling ceiling must hold before ``BridgeAtCeilingAlarm`` fires.
+CEILING_ALARM_PERIODS = 3
 
 #: Construct IDs of the bridge's log group and WAF logging (``<id>Logs`` is the WAF log group). The
 #: ``agentcore`` branch keeps the retained ones under the same IDs, so their logical IDs match.
@@ -92,6 +102,27 @@ ORIGIN_VERIFY_SECRET_ID = "OriginVerifySecret"  # noqa: S105 (a construct ID, no
 #: Where the Orchestrator status callback goes in ``agentcore`` (the front-door sink on
 #: ``OwlBankApi``); ``scripts/twilio_setup.py`` reads it from the ``OrchestratorCallbackPath`` output.
 ORCHESTRATOR_CALLBACK_PATH = "/voice/orchestrator"
+#: The bridge's own target group ARN: before each planned-stop hand-over pass the bridge checks that
+#: another target in it is healthy (src/tac_bridge/peer_check.py). An ARN, not a secret.
+TARGET_GROUP_ENV = "BRIDGE_TARGET_GROUP_ARN"
+#: The drain length in seconds: the bridge ends its stop hand-over passes before the ALB closes
+#: connections at the end of the drain.
+DRAIN_ENV = "BRIDGE_DRAIN_S"
+TARGET_HEALTH_ACTION = "elasticloadbalancing:DescribeTargetHealth"
+TARGET_HEALTH_SID = "DescribeOwnTargetHealth"
+#: Task role statements only the Fargate hosting has (the AgentCore execution role has no target group).
+FARGATE_ONLY_SIDS = frozenset({TARGET_HEALTH_SID, bridge_stops.TASK_READ_SID})
+TARGET_HEALTH_REASON = (f"{TARGET_HEALTH_ACTION} has no resource-level permissions (no resource types in the "
+                        "Service Authorization Reference), so its resource must be '*'. It is read-only; the "
+                        "bridge calls it only for its own target group before a planned-stop hand-over.")
+_NOTHING_ELSE = " Nothing else uses '*'."
+
+
+def fargate_star_reason(reason: str) -> str:
+    """The Fargate task role's one ``AwsSolutions-IAM5[Resource::*]`` reason: ``reason`` (the shared
+    bridge reason) with the target-health read added before its closing sentence."""
+    base = reason.removesuffix(_NOTHING_ELSE)
+    return f"{base} Also {TARGET_HEALTH_REASON}{_NOTHING_ELSE}"
 #: Construct ID of the relay parameter, the same in both hostings, so a switch
 #: updates its value in place.
 RELAY_PARAMETER_ID = "RelayParameter"
@@ -268,7 +299,7 @@ class BridgeStack(Stack):
                 conditions={"StringEquals": {"aws:SourceAccount": self.account},
                             "ArnLike": {"aws:SourceArn": f"arn:{self.partition}:ecs:{self.region}:{self.account}:*"}}))
         task_def = ecs.FargateTaskDefinition(
-            self, "TaskDef", cpu=512, memory_limit_mib=1024, task_role=task_role,
+            self, "TaskDef", cpu=cfg.bridge_cpu, memory_limit_mib=cfg.bridge_memory_mib, task_role=task_role,
             runtime_platform=ecs.RuntimePlatform(cpu_architecture=ecs.CpuArchitecture.ARM64,
                                                  operating_system_family=ecs.OperatingSystemFamily.LINUX))
 
@@ -287,6 +318,9 @@ class BridgeStack(Stack):
                      for env, (s, field) in TASK_SECRETS.items()},
             readonly_root_filesystem=True,
             health_check=None,  # the ALB target group health check covers /health
+            # SIGTERM to SIGKILL: the Fargate maximum, in every mode. The bridge hands its open
+            # calls back to the front door on SIGTERM (about 90 s); the 30 s default would cut it.
+            stop_timeout=Duration.seconds(STOP_TIMEOUT_S),
         )
         grant_secret_decrypt(self, task_def.obtain_execution_role(), key)
         ack(task_def.obtain_execution_role(), "AwsSolutions-IAM5[Resource::*]",
@@ -306,15 +340,19 @@ class BridgeStack(Stack):
         grant_bridge_backend(self, task_def.task_role, cfg=cfg, key=key, token_key=token_key,
                              tables=tables, bank_tools_arn=bank_tools_arn,
                              gateway_arn=gateway_arn, memory_arn=memory_arn,
-                             star_reason=call_observability.bridge_star_reason(cfg, BRIDGE_STAR_REASON))
+                             star_reason=fargate_star_reason(
+                                 call_observability.bridge_star_reason(cfg, BRIDGE_STAR_REASON)))
         # Call observability: the traces log group, its stream and X-Ray policy, the
         # TraceReader role and the task role's X-Ray grant. Nothing when off.
         if cfg.call_observability_on:
             call_observability.bridge_traces(self, cfg, task_role=task_def.task_role)
 
+        # With autoscaling on, DesiredCount is left out of the template: CloudFormation then
+        # keeps the running count on update, where a stated count would drop a scaled-out fleet
+        # to the minimum on every deploy. Application Auto Scaling raises it to the minimum.
         service = ecs.FargateService(
             self, "Service", cluster=cluster, task_definition=task_def,
-            desired_count=cfg.bridge_desired_count,
+            desired_count=None if cfg.autoscaling_on else cfg.bridge_desired_count,
             assign_public_ip=False,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PRIVATE_WITH_EGRESS),
             security_groups=[task_sg],
@@ -363,11 +401,22 @@ class BridgeStack(Stack):
             "Bridge", port=CONTAINER_PORT, protocol=elbv2.ApplicationProtocol.HTTPS,
             targets=[service],
             deregistration_delay=Duration.seconds(cfg.deregistration_delay_s),
+            # Two checks at 15 s: a replacement task counts as healthy after about 30 s instead of
+            # the ALB default of five checks (75 s), which shortens deploys and the bridge's wait for
+            # a healthy peer before it hands calls over.
             health_check=elbv2.HealthCheck(path="/health", healthy_http_codes="200",
-                                           protocol=elbv2.Protocol.HTTPS,
+                                           protocol=elbv2.Protocol.HTTPS, healthy_threshold_count=2,
                                            interval=Duration.seconds(15), timeout=Duration.seconds(5)),
             **route,
         )
+        # The healthy-peer check before a planned-stop hand-over: the target group's ARN and a
+        # read of its target health (acknowledged in the task role's one Resource::* reason above).
+        container.add_environment(TARGET_GROUP_ENV, tg.target_group_arn)
+        container.add_environment(DRAIN_ENV, str(cfg.deregistration_delay_s))
+        task_role.add_to_principal_policy(iam.PolicyStatement(
+            sid=TARGET_HEALTH_SID, actions=[TARGET_HEALTH_ACTION], resources=["*"]))
+        if cfg.autoscaling_on:
+            self._autoscaling(cfg, service)
 
         if custom_domain:
             acl_name = f"{cfg.name_prefix}-alb"
@@ -428,10 +477,22 @@ class BridgeStack(Stack):
                                 dimensions_map={"ClusterName": cluster.cluster_name,
                                                 "ServiceName": service.service_name},
                                 statistic="Minimum", period=Duration.minutes(1))
+            floor = (f"Fewer than {cfg.bridge_desired_count} bridge tasks running (the scaling minimum)"
+                     if cfg.autoscaling_on else f"Fewer than {cfg.bridge_desired_count} bridge tasks running")
             alarms.alarm("RunningTasksAlarm", running, threshold=cfg.bridge_desired_count,
                          comparison=cw.ComparisonOperator.LESS_THAN_THRESHOLD, evaluation_periods=5,
-                         missing=cw.TreatMissingData.BREACHING,
-                         description=f"Fewer than {cfg.bridge_desired_count} bridge tasks running")
+                         missing=cw.TreatMissingData.BREACHING, description=floor)
+        if cfg.autoscaling_on:
+            # DesiredTaskCount, not RunningTaskCount: during a deploy the running count briefly
+            # exceeds the maximum (max_healthy_percent=200) and would alarm falsely.
+            desired = cw.Metric(namespace="ECS/ContainerInsights", metric_name="DesiredTaskCount",
+                                dimensions_map={"ClusterName": cluster.cluster_name,
+                                                "ServiceName": service.service_name},
+                                statistic="Minimum", period=five)  # at the ceiling all period
+            alarms.alarm("BridgeAtCeilingAlarm", desired, threshold=cfg.bridge_max_tasks,
+                         evaluation_periods=CEILING_ALARM_PERIODS,
+                         description=(f"The bridge has wanted its scaling maximum of {cfg.bridge_max_tasks} "
+                                      "tasks for 15 minutes; raise bridgeMaxTasks if CPU stays above target"))
         if self.distribution is None:
             alarms.waf_blocked("AlbWafBlockedAlarm", acl_name, self.region)
         else:
@@ -451,12 +512,34 @@ class BridgeStack(Stack):
         # Here, not in Compute: this stack deploys last of the two, so every group exists. The
         # queries name the groups as strings, so there are no cross-stack references.
         saved_queries(self)
+        # Planned stops: ECS's task event, the stop-record Lambda and its alarms, the record's
+        # table name in the container and the task role's read of it.
+        bridge_stops.build_fargate(self, cfg, key=key, cluster=cluster, service=service,
+                                   task_role=task_role, container=container, alarms=alarms)
         # Model failover: model_unavailable and ActiveRank, only when on.
         model_failover.bridge_alarms(self, cfg, alarms, log_group)
         if cfg.call_observability_on:
             call_observability.CallAlarms(self, cfg, alarm_topic).build(log_group)
             call_observability.call_timeline_query(
                 self, traces_log_group_name=call_observability.TRACES_LOG_GROUP_NAME)
+
+    def _autoscaling(self, cfg: InfraConfig, service: ecs.FargateService) -> None:
+        """``bridgeMaxTasks`` set: a scaling target from ``bridgeDesiredCount`` to ``bridgeMaxTasks``
+        and one CPU target-tracking policy. Scale-out reacts within a minute; scale-in waits at least 10 minutes
+        between steps, and no less than the drain, ``deregistration_delay_s``, each removed task takes.
+        Application Auto Scaling uses its service-linked role, so no IAM is added here."""
+        scaling = service.auto_scale_task_count(min_capacity=cfg.bridge_desired_count,
+                                                max_capacity=cfg.bridge_max_tasks)
+        scaling.scale_on_cpu_utilization(
+            "Cpu", target_utilization_percent=cfg.bridge_scale_cpu_target,
+            scale_out_cooldown=Duration.seconds(SCALE_OUT_COOLDOWN_S),
+            scale_in_cooldown=Duration.seconds(max(SCALE_IN_COOLDOWN_S, cfg.deregistration_delay_s)))
+        CfnOutput(self, "BridgeAutoscaling",
+                  value=(f"min={cfg.bridge_desired_count} max={cfg.bridge_max_tasks} "
+                         f"cpuTarget={cfg.bridge_scale_cpu_target} taskCpu={cfg.bridge_cpu} "
+                         f"drainSeconds={cfg.deregistration_delay_s}"),
+                  description="Bridge task autoscaling: task range, CPU target (percent of the task's "
+                              "CPU), task CPU units and drain")
 
     # ------------------------------------------------------------------ agentcore
 
@@ -553,13 +636,14 @@ class BridgeStack(Stack):
         """The Fargate resources that are ``RETAIN`` with a fixed name, kept in the template
         with the same construct IDs and properties, so a switch back to Fargate updates them instead
         of failing on "already exists". The origin-verify secret exists in the CloudFront mode
-        only; the bridge and WAF log groups are retained only at ``stage=prod``."""
+        only; the bridge, WAF and stop-record Lambda log groups are retained only at ``stage=prod``."""
         if not cfg.custom_domain_mode:
             self.origin_verify = self._origin_verify_secret(cfg, key)
         if cfg.is_prod:
             log_group_fn(self, BRIDGE_LOGS_ID, cfg=cfg, key=key, name=BRIDGE_LOG_GROUP_NAME)
             log_group_fn(self, f"{WAF_LOGGING_ID}Logs", cfg=cfg, key=key,
                          name=f"aws-waf-logs-{cfg.name_prefix}-{waf_log_which(cfg)}")
+        bridge_stops.dormant_log_group(self, cfg, key)
 
     # ------------------------------------------------------------------ Fargate helpers
 

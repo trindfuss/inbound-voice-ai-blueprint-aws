@@ -290,7 +290,7 @@ No, silence after one re-prompt, or cancel: nothing runs and the model gets `CAN
 
 ### Hand-off tools: leaving the AI on purpose
 
-`authenticate` starts a step-up and `escalate` transfers to a person (section 12). Both end the Conversation Relay session; the front door takes over. `end_call` is for a caller who says they are done: the front door says the goodbye in the caller's language, revokes the call's token and hangs up (reason `caller_done`, not an escalation, no queue). The front door can also escalate on its own, without the `escalate` tool, for the system-decided reasons in section 12.
+`authenticate` starts a step-up and `escalate` transfers to a person (section 12). Both end the Conversation Relay session; the front door takes over. `end_call` is for a caller who says they are done: the front door says the goodbye in the caller's language, revokes the call's token and hangs up (reason `caller_done`, not an escalation, no queue). The front door can also escalate on its own, without the `escalate` tool, for the system-decided reasons in section 12. A bridge task that is stopping ends its open sessions with the hand-off reason `relocate`: the front door reconnects the call silently to the same conversation, with no greeting and no queue.
 
 ### Adding or changing a tool
 
@@ -633,7 +633,7 @@ After a call ends, one summary and up to 5 observations are written to Memory. T
 
 If the verified customer's record has no Memory identifier, nothing is written.
 
-**What a recap never holds:** verification answers, one-time codes, card, account or Social Security digits, or any factor value. Three steps remove them, run on the transcript before the model sees it and on the model's output. (1) The factor values spoken on this call are removed by exact match, whether said as digits or as number words (English and Spanish, "nine four one oh five"), even with fillers or punctuation between the parts ("nine four, uh, one oh five") within one line of the transcript. (2) Any run of 4 or more digits or number words is masked (dates, money amounts and clock times such as 10:30 written as digits are kept when they stand on their own). (3) Comprehend masks the remaining PII. This lowers the risk; it doesn't promise that no sensitive text is left. If redaction fails or is switched off, nothing is written. Conversational Memory has no PII control of its own: Twilio's documentation says it is "not intended for use with sensitive information about individuals", and it isn't PCI or HIPAA. So this scrub is the only one between the call and Memory.
+**What a recap never holds:** verification answers, one-time codes, card, account or Social Security digits, or any factor value. Three steps remove them, run on the transcript before the model sees it and on the model's output. (1) The factor values spoken on this call are removed by exact match, whether said as digits or as number words (English and Spanish, "nine four one oh five"), even with fillers or punctuation between the parts ("nine four, uh, one oh five") within one line of the transcript. (2) Any run of 4 or more digits or number words is masked (dates, money amounts and clock times such as 10:30 written as digits are kept when they stand on their own). (3) Comprehend masks the remaining PII. This lowers the risk; it doesn't promise that no sensitive text is left. If redaction fails or is switched off, nothing is written. Conversation Memory has no PII control of its own: it is "not intended for use with sensitive information about individuals", and it isn't PCI compliant. So this scrub is the only one between the call and Memory.
 
 The policy switch `memory.write` (default on) turns writing off without a deploy. The recap writes one log line per call, `recap_written` or `recap_skipped` with the reason. It carries the call SID and profile ID, never the recap text.
 
@@ -797,7 +797,7 @@ The resolver needs the raw words to resolve messy speech. They go to Bedrock in 
 
 ### Compliance notes
 
-This is engineering guidance, not legal advice. Twilio documents TAC, Conversation Orchestrator and Conversation Intelligence as not PCI compliant and not HIPAA-eligible, so no flow should take card numbers or health data through the AI conversation. For card payments by phone, use `<Pay>` on a separate PCI Mode account (account-wide and irreversible, so decide before traffic). The one-time code's wording and consent basis need the deploying bank's compliance review.
+This is engineering guidance, not legal advice. TAC, Conversation Orchestrator and Conversation Intelligence are not PCI compliant, and they are HIPAA Eligible Services only under the conditions in Architecting for HIPAA on Twilio, so no flow should take card numbers or health data through the AI conversation. For card payments by phone, use `<Pay>` on a separate PCI Mode account (account-wide and irreversible, so decide before traffic). The one-time code's wording and consent basis need the deploying bank's compliance review.
 
 ## 14. The admin console
 
@@ -908,7 +908,7 @@ The same bridge image, with the same agent loop, memory, masking, silence watch 
 
 ### Scaling for production
 
-One task is a single point of failure. Run two or more across Availability Zones with one NAT gateway each, add autoscaling sized from a load test, and set the deregistration delay above the longest expected call. Call state is in DynamoDB and history in AgentCore Memory, so a reconnect can land on any task; no session stickiness is needed.
+One task is a single point of failure. Run two or more across Availability Zones with one NAT gateway each (the production guide recommends `bridgeDesiredCount=2` as the floor), turn on autoscaling with `bridgeMaxTasks` (off by default, CPU target tracking at 30 % by default, the last CPU level where replies stay flat, so a task is added before callers hear a delay), and set the deregistration delay (300 s by default) above the longest expected call. A task that stops, on a deploy or a scale-in, notices it from ECS's own stop event, which a small Lambda records in DynamoDB and the task reads every 10 s, because the load balancer closes calls at the end of the drain and the stop signal (and the task's metadata status) comes only after that; the production guide's "How a planned stop moves a call" follows one stop step by step. It hands its open calls back to the front door with the hand-off reason `relocate`, and the front door reconnects each one silently to the same conversation, with a short pause for the caller. A task crash or the loss of an Availability Zone still drops its calls. A Fargate load run puts the default task (1 vCPU / 2 GB, `bridgeCpu`) at about 150 live calls at the 30 % target (an estimate from a multi-call bench, limited by CPU); the figures, their limits and the autoscaling settings are in the production guide, section 1, "Load test and scale-out". Call state is in DynamoDB and history in AgentCore Memory, so a reconnect can land on any task; no session stickiness is needed.
 
 ## 17. Security controls
 
@@ -999,11 +999,11 @@ Every mutating script defaults to a dry run. The exact commands are in the READM
 
 ### Production checklist highlights
 
-- Custom-domain mode, at least two bridge tasks across AZs with autoscaling.
+- Custom-domain mode, at least two bridge tasks across AZs with autoscaling (`bridgeMaxTasks`).
 - WAF managed rules read in count mode, then switched to block; rate limits raised after a load test.
 - Every verification factor flagged `sensitive`; a deliberate choice of `acceptSpokenFactors` and `slotModeCeiling`.
 - Bedrock model-invocation logging off (or text delivery off), checked by preflight.
-- Sizing tasks, quotas, sampling and cost for your own volume (the blueprint is not load-tested; section 22).
+- Sizing tasks, quotas, sampling and cost for your own volume (the blueprint's load tests used a bench, not live calls, so its calls per task are estimates; section 22).
 - Compliance review of PCI scope, recording, the code's SMS wording and data retention.
 
 The full list is in `docs/production-guide.md`.
@@ -1102,7 +1102,7 @@ This section collects what the rest of the guide leaves out on purpose: known li
 
 - **End-of-speech wait on answers that need the resolver.** Such an answer waits several seconds from the caller's last word to the final result, because the recognizer keeps the Gather open about 4 s before the 3 s timeout starts. Answers that finish early (complete digits, an exact card name) don't pay it. `speechTimeout` is the setting to tune first.
 - **Outcomes spoken before the AI reconnects can't be interrupted.** A caller who speaks during a payment result has to repeat the request afterwards.
-- **Capacity:** single Region, one bridge task by default and no autoscaling. Production needs two or more tasks across Availability Zones.
+- **Capacity:** single Region, one bridge task by default and autoscaling off. Production needs two or more tasks across Availability Zones.
 - **TLS from the load balancer to the bridge task** isn't built, in either exposure mode.
 - **Egress isn't restricted by destination.** A domain allow-list (Route 53 Resolver DNS Firewall or AWS Network Firewall) is documented, not built.
 - **Orchestrator conversations rely on a close signal (with Flex; without it only Orchestrator's own status timeouts close them).** If it is lost, or `humanLegConversation=off` (the front door then closes nothing), Orchestrator's own timeouts are the backstop. With transcription starting at the agent's accept, a queue wait longer than Orchestrator's closed timeout could close the conversation before pickup; raise the timeouts if your queues wait that long (production guide, "The human leg: transcript, Memory and retention").
@@ -1110,7 +1110,7 @@ This section collects what the rest of the guide leaves out on purpose: known li
 - **An unverified caller's recap can mix people on a shared phone** (section 11, "How a call reaches a profile").
 - **Slot modes are covered by automated tests** (a ZIP correction, Spanish card names, `generative` mode). Behavior on real calls varies with speech recognition, so test your own prompts and languages.
 - **Streaming's gain at the caller's ear is smaller than its model-side gain.** The bench measured 0.26 s p50 and 0.45 s p90 per answer. Conversation Relay starts speaking about 100 to 150 ms later on streamed fragments than on a whole message, which takes back part of that. A caller-side difference of about 0.2 s is too small to resolve with the number of calls measured.
-- **Not load-tested.** Size tasks, quotas, trace sampling and cost for your own volume before production.
+- **Load-tested with a bench, not live calls.** The bridge and the real agent path were measured in one process on a laptop, and the real agent path again on Fargate at 0.5 and 1 vCPU (production guide, section 1, "Load test and scale-out"). Those runs set the default task size (1 vCPU / 2 GB) and the autoscaling CPU target (`bridgeScaleCpuTarget`, default 30, the last CPU at which replies and the event loop's stalls stay flat, less headroom for a scale-out). Nothing ran behind the load balancer, over real WebSockets or on AgentCore Runtime, so the calls per task are estimates. Size tasks, quotas, trace sampling and cost for your own volume before production.
 
 ### Evaluation limits
 

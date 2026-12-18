@@ -12,6 +12,13 @@
 * **AgentCore** (``OWLBANK_HOSTING=agentcore``): plain HTTP. The Runtime contract is HTTP on port
   8080, and the Runtime terminates TLS in front of the container.
 
+**Planned stop** (:class:`DrainingServer`): on SIGTERM, uvicorn's ``Server.shutdown`` closes every
+WebSocket with 1012 before the app's lifespan shutdown runs. The override first runs the app's
+before-close hooks (:func:`tac_bridge.app.run_before_close`, at most :data:`RELOCATE_BUDGET_S`),
+while the sockets are still open, so the bridge can hand each call back to the front door; then
+uvicorn's own shutdown. The budget plus uvicorn's shutdown and the lifespan's (a few seconds) stays
+inside the container's 120 s stop timeout (``bridge_stack.STOP_TIMEOUT_S``, the Fargate maximum).
+
 Run: ``python -m tac_bridge.serve`` (the Dockerfile's CMD). ``python -m tac_bridge.serve --healthcheck``
 probes ``/health`` the same way (HTTPS without verification on Fargate, HTTP on AgentCore) and exits
 0 when it answers 200.
@@ -20,7 +27,9 @@ probes ``/health`` the same way (HTTPS without verification on Fargate, HTTP on 
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
+import socket
 import ssl
 import sys
 import tempfile
@@ -34,7 +43,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from owlbank import obs
 from tac_bridge.hosting import hosting_from_env
+
+log = logging.getLogger(__name__)
 
 APP = "tac_bridge.app:build_app_from_env"
 HOST = "0.0.0.0"  # noqa: S104  # nosec B104 (the container port; only the ALB security group reaches it)
@@ -42,6 +54,29 @@ PORT = 8080
 HEALTH_PATH = "/health"
 CERT_COMMON_NAME = "owlbank-bridge"
 CERT_DAYS = 365
+#: The longest the before-close hooks may run at a planned stop. With uvicorn's shutdown and the
+#: lifespan's after it, this stays inside the 120 s container stop timeout (SIGTERM to SIGKILL).
+RELOCATE_BUDGET_S = 90.0
+#: uvicorn's wait for connection tasks after it closes the sockets. With the hand-over's budget it leaves
+#: about 10 s of the container's 120 s stop timeout for the lifespan's shutdown hooks (the final flush),
+#: which have no bound of their own.
+GRACEFUL_SHUTDOWN_S = 20
+
+
+class DrainingServer(uvicorn.Server):
+    """``uvicorn.Server`` that runs the app's before-close hooks before closing any connection."""
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        # Imported here, not at the top: the ``--healthcheck`` probe runs this module every few
+        # seconds and must not pay for importing the app.
+        from tac_bridge import app as app_module  # noqa: PLC0415
+
+        try:
+            await app_module.run_before_close(budget_s=RELOCATE_BUDGET_S)
+        except Exception as exc:  # noqa: BLE001 - uvicorn's shutdown must run whatever happened
+            obs.log_caught(log, "before_close failed", exc, operation="before_close",
+                           decision="ignored_best_effort")
+        await super().shutdown(sockets)
 
 
 def tls_enabled(env: Mapping[str, str]) -> bool:
@@ -92,8 +127,9 @@ def pem_path(pem: bytes) -> Iterator[str]:
 
 
 def make_server(env: Mapping[str, str] | None = None, *, app: str = APP, port: int = PORT,
-                host: str = HOST, factory: bool = True) -> uvicorn.Server:
-    """A loaded ``uvicorn.Server``, ready to ``run()``. Same options as the former uvicorn command line.
+                host: str = HOST, factory: bool = True) -> DrainingServer:
+    """A loaded :class:`DrainingServer`, ready to ``run()``. Same options as the former uvicorn command
+    line.
 
     WebSocket keepalive is explicit: a ping every 20 s, and a connection with no pong within 20 s is
     closed. This is also uvicorn's default; it is spelled out so an upgrade can't change it silently,
@@ -103,10 +139,11 @@ def make_server(env: Mapping[str, str] | None = None, *, app: str = APP, port: i
     env = os.environ if env is None else env
     cfg = uvicorn.Config(app, factory=factory, host=host, port=port, server_header=False,
                          access_log=False, ws_ping_interval=20.0, ws_ping_timeout=20.0,
+                         timeout_graceful_shutdown=GRACEFUL_SHUTDOWN_S,
                          ssl_context_factory=_self_signed_context if tls_enabled(env) else None)
     # load() builds the SSL context first, then imports and builds the app.
     cfg.load()
-    return uvicorn.Server(cfg)
+    return DrainingServer(cfg)
 
 
 def server_ssl_context() -> ssl.SSLContext:

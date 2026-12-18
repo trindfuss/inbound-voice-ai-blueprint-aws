@@ -28,6 +28,7 @@ from owlbank_infra.call_observability import (
     XRAY_WRITE_ACTIONS,
 )
 from owlbank_infra.config import ConfigError
+from owlbank_infra.bridge_stack import fargate_star_reason
 from owlbank_infra.grants import BRIDGE_STAR_REASON
 
 ACCOUNT = "111111111111"
@@ -328,7 +329,7 @@ def test_off_task_role_has_no_xray(synth_any):
     assert not [s for s in sts if any(a.startswith("xray:") for a in _as_list(s["Action"]))]
     reasons = [r for path, rule, r in synth_any.acks
                if path.endswith("/TaskRole") and rule == "AwsSolutions-IAM5[Resource::*]"]
-    assert reasons == [BRIDGE_STAR_REASON]
+    assert reasons == [fargate_star_reason(BRIDGE_STAR_REASON)]
 
 
 # --------------------------------------------------------------------------- Env

@@ -35,8 +35,9 @@ from conftest import INFRA
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from owlbank_infra import bridge_stops
 from owlbank_infra.app_builder import build_app
-from owlbank_infra.bridge_stack import TASK_SECRETS, bridge_base_env
+from owlbank_infra.bridge_stack import DRAIN_ENV, FARGATE_ONLY_SIDS, TARGET_GROUP_ENV, TASK_SECRETS, bridge_base_env
 from owlbank_infra.config import from_context
 from owlbank_infra.grants import BRIDGE_TABLES_RO, BRIDGE_TABLES_RW, function_arn
 from owlbank_infra.nag import ACKS
@@ -168,7 +169,11 @@ def test_runtime_environment_has_secret_arns_never_values(built, mode):
     bridge_env = {e["Name"] for e in _one(built["templates"]["OwlBankBridge"],
                                           "AWS::ECS::TaskDefinition")[1]["Properties"]
                   ["ContainerDefinitions"][0]["Environment"]}
-    assert bridge_env - {"TWILIO_VOICE_PUBLIC_DOMAIN"} <= set(env)
+    fargate_only = {TARGET_GROUP_ENV, DRAIN_ENV, bridge_stops.TABLE_ENV}
+    assert bridge_env - {"TWILIO_VOICE_PUBLIC_DOMAIN", *fargate_only} <= set(env)
+    assert TARGET_GROUP_ENV not in env  # no target group to check
+    assert DRAIN_ENV not in env  # no load balancer drain
+    assert bridge_stops.TABLE_ENV not in env  # no ECS task to stop
 
 
 def test_credential_env_matches_the_fargate_task_secrets():
@@ -251,7 +256,8 @@ def test_parts_name_r_and_e(built):
 def _fargate_task_statements(built):
     tpl = built["templates"]["OwlBankBridge"]
     cfg = built["stacks"]["compute"].cfg
-    return _statements(_policies_of(tpl, _role_lid(tpl, cfg.bridge_task_role_name)))
+    return [s for s in _statements(_policies_of(tpl, _role_lid(tpl, cfg.bridge_task_role_name)))
+            if s.get("Sid") not in FARGATE_ONLY_SIDS]
 
 
 def test_fargate_task_role_still_has_the_application_statements(built):

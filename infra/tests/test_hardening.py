@@ -348,7 +348,9 @@ def test_comprehend_pii_detect(synth_default, stack, role):
 
 #: The only actions allowed on Resource "*", each with no resource-level permissions.
 STAR_RESOURCE_ACTIONS = {"xray:PutTraceSegments", "xray:PutTelemetryRecords", "ecr:GetAuthorizationToken",
-                         "comprehend:DetectPiiEntities"}
+                         "comprehend:DetectPiiEntities",
+                         # The bridge's healthy-peer check before a planned-stop hand-over.
+                         "elasticloadbalancing:DescribeTargetHealth"}
 
 
 def test_star_resources_only_for_unscopable_actions(synth_any):

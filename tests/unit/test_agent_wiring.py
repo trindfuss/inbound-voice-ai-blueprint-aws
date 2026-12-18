@@ -207,7 +207,7 @@ def offline_start(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     root = Path(__file__).resolve().parents[2] / "data"
     seed.apply_plan(seed.build_plan(seed.load_json(root / "fixtures.json"), seed.load_json(root / "policy.json"),
                                     seed.load_json(root / "prompt_catalog.json"), stage="test"), store)
-    monkeypatch.setattr("owlbank.store.DynamoStore.from_settings", classmethod(lambda _cls, _s: store))
+    monkeypatch.setattr("owlbank.store.DynamoStore.from_settings", classmethod(lambda _cls, _s, **_kw: store))
 
     def gateway(url: str, region: str) -> FakeGatewayProvider:
         seen["gateway"].append((url, region))
@@ -329,6 +329,35 @@ def test_a_failing_shutdown_hook_is_logged(offline_start: dict[str, Any], caplog
     assert rec and rec[0].decision == "ignored_best_effort"
 
 
+def test_the_stop_watch_runs_with_the_lifespan_only_with_the_metadata_endpoint_and_the_table(
+        offline_start: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Outside ECS (tests, local runs) there is no watch; under ECS on Fargate it starts with the
+    app and stops before the agent closes."""
+    from tac_bridge.stop_watch import TaskStopWatch
+
+    assert build_app_from_env({**_BRIDGE_ENV, **STRANDS_ENV}).state.stop_watch is None
+    order: list[str] = []
+
+    async def start(self: TaskStopWatch) -> None:
+        order.append("watch_start")
+
+    async def stop(self: TaskStopWatch) -> None:
+        order.append("watch_stop")
+
+    async def aclose(self: StrandsAgentClient) -> None:
+        order.append("agent_close")
+
+    monkeypatch.setattr(TaskStopWatch, "start", start)  # no record read in a test
+    monkeypatch.setattr(TaskStopWatch, "stop", stop)
+    monkeypatch.setattr(StrandsAgentClient, "aclose", aclose)
+    app = build_app_from_env({**_BRIDGE_ENV, **STRANDS_ENV,
+                              "ECS_CONTAINER_METADATA_URI_V4": "http://169.254.170.2/v4/abc",
+                              "OWLBANK_TABLE_BRIDGESTOPS": "owlbank-bridgestops"})
+    assert isinstance(app.state.stop_watch, TaskStopWatch)
+    assert _health(app) == {"ok": True}
+    assert order == ["watch_start", "watch_stop", "agent_close"]
+
+
 # --------------------------------------------------------------------------- prewarm
 
 
@@ -343,39 +372,180 @@ class _Clients:
         return object()
 
 
-def test_memory_factory_prewarm_builds_the_clients_the_session_manager_uses(monkeypatch: Any) -> None:
-    light_memory_client(monkeypatch)
-    built: list[str | None] = []
+def test_memory_factory_prewarm_builds_only_the_shared_clients(monkeypatch: Any) -> None:
+    """The prewarm builds no library ``MemoryClient`` (a throwaway session and two clients, garbage
+    a full collection pauses the process for), only the shared clients, with the session
+    manager's user agent."""
+    built: list[Any] = []
     real = acs._acm.MemoryClient
 
     class Recording(real):  # type: ignore[misc, valid-type]
-        def __init__(self, region_name: str | None = None, **kw: Any) -> None:
-            built.append(region_name)
-            super().__init__(region_name=region_name, **kw)
+        def __init__(self, *a: Any, **kw: Any) -> None:  # pragma: no cover - must not run
+            built.append(1)
+            super().__init__(*a, **kw)
 
     monkeypatch.setattr(acs._acm, "MemoryClient", Recording)
     clients = _Clients()
     factory = acs.memory_session_manager_factory("mem-1", "us-east-1", boto_session=clients)
     factory.prewarm()
-    assert built == ["us-east-1"]
+    assert built == []
     assert clients.made == [("bedrock-agentcore-control", "strands-agents"), ("bedrock-agentcore", "strands-agents")]
 
 
 def test_shared_clients_are_reused_after_the_prewarm() -> None:
     made: list[str] = []
+    sessions: list[int] = []
 
     class Session:
+        def __init__(self) -> None:
+            sessions.append(1)
+
         def client(self, service: str, region_name: str | None = None, config: Any = None) -> Any:
             made.append(service)
             return SimpleNamespace(service=service)
 
     shared = acs._SharedBotoClients("us-east-1", session_factory=Session)
     factory = acs.MemorySessionManagerFactory("mem-1", "us-east-1", boto_session=shared)
-    with patch.object(acs._acm, "MemoryClient", lambda **_k: None):
-        factory.prewarm()
+    factory.prewarm()
     first = shared.client("bedrock-agentcore")
     assert shared.client("bedrock-agentcore") is first
     assert made == ["bedrock-agentcore-control", "bedrock-agentcore"]  # nothing new after the prewarm
+    assert sessions == [1]  # one session for both services
+
+
+class _BotoCounts:
+    """Counts ``boto3.Session`` creations and ``client()`` builds, keeping the real ones."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import boto3.session
+
+        self.sessions = 0
+        self.clients = 0
+        real_init = boto3.session.Session.__init__
+        real_client = boto3.session.Session.client
+
+        def init(session: Any, *a: Any, **kw: Any) -> None:
+            self.sessions += 1
+            real_init(session, *a, **kw)
+
+        def client(session: Any, *a: Any, **kw: Any) -> Any:
+            self.clients += 1
+            return real_client(session, *a, **kw)
+
+        monkeypatch.setattr(boto3.session.Session, "__init__", init)
+        monkeypatch.setattr(boto3.session.Session, "client", client)
+
+
+def _offline_session_managers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Real session managers with nothing read from Memory: Strands' repository start-up (the only
+    AWS call in the constructor) is stubbed, and boto3 gets dummy credentials and no profile."""
+    from strands.session.repository_session_manager import RepositorySessionManager
+
+    monkeypatch.setattr(RepositorySessionManager, "__init__", lambda *_a, **_k: None)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+
+
+@pytest.mark.parametrize("prewarm", [False, True])
+def test_building_session_managers_creates_no_session_or_client_after_the_first(
+        monkeypatch: pytest.MonkeyPatch, prewarm: bool) -> None:
+    """Each call builds a session manager. With the library's own session handling that built a
+    ``boto3.Session`` and its clients per call, then threw them away: about 40,000 objects of
+    garbage each, and full collections of it froze the process for hundreds of milliseconds. A
+    library change that brings any of it back fails here."""
+    _offline_session_managers(monkeypatch)
+    counts = _BotoCounts(monkeypatch)
+    factory = acs.memory_session_manager_factory("mem-1", "us-east-1")
+    if prewarm:
+        factory.prewarm()
+    else:
+        factory("CA" + "0" * 32, "new")
+    assert counts.sessions == 1 and counts.clients == 2  # the shared session and its two clients
+    managers = [factory("CA" + str(i) * 32, mode) for i, mode in zip(range(1, 6), ["new", "reload"] * 3, strict=False)]
+    assert (counts.sessions, counts.clients) == (1, 2)
+    shared = factory._clients
+    for m in managers:
+        assert m.memory_client.gmdp_client is shared.client("bedrock-agentcore")
+        assert m.memory_client.gmcp_client is shared.client("bedrock-agentcore-control")
+
+
+# --------------------------------------------------------------------------- connection pools
+
+
+@pytest.fixture
+def pool_threads(monkeypatch: pytest.MonkeyPatch) -> int:
+    """The bridge's I/O pool as installed with 37 threads, and dummy credentials for the clients."""
+    from tac_bridge import threads
+
+    monkeypatch.setattr(threads, "_installed", 37)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+    monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    return 37
+
+
+def test_the_bedrock_client_pools_a_connection_per_io_thread_and_keeps_the_read_timeout(
+        pool_threads: int) -> None:
+    from strands.models.bedrock import DEFAULT_READ_TIMEOUT
+
+    model = acs.default_model_factory(settings())
+    config = model.client.meta.config  # type: ignore[attr-defined]
+    assert config.max_pool_connections == pool_threads
+    assert config.read_timeout == DEFAULT_READ_TIMEOUT
+    assert "strands-agents" in (config.user_agent_extra or "")
+
+
+def test_the_tool_lambda_client_pools_a_connection_per_io_thread(pool_threads: int) -> None:
+    from tac_bridge.bridge import LambdaBackendClient
+
+    client = LambdaBackendClient("bank-tools", region_name="us-east-1")._lambda()
+    assert client.meta.config.max_pool_connections == pool_threads
+
+
+def test_the_kms_store_and_comprehend_clients_pool_a_connection_per_io_thread(
+        offline_start: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    import boto3
+
+    real_client = boto3.client
+    configs: dict[str, Any] = {}
+
+    def client(service: str, *args: Any, **kwargs: Any) -> Any:
+        configs[service] = kwargs.get("config")
+        return real_client(service, *args, **kwargs)
+
+    store = MemoryStore()
+    root = Path(__file__).resolve().parents[2] / "data"
+    seed.apply_plan(seed.build_plan(seed.load_json(root / "fixtures.json"), seed.load_json(root / "policy.json"),
+                                    seed.load_json(root / "prompt_catalog.json"), stage="test"), store)
+
+    def from_settings(_cls: Any, _settings: Any, **kwargs: Any) -> MemoryStore:
+        configs["dynamodb"] = kwargs.get("client_config")
+        return store
+
+    monkeypatch.setattr("boto3.client", client)
+    monkeypatch.setattr("owlbank.store.DynamoStore.from_settings", classmethod(from_settings))
+    monkeypatch.setenv("OWLBANK_BRIDGE_IO_THREADS", "41")  # read from the process, as the lifespan does
+    build_app_from_env({**_BRIDGE_ENV, **STRANDS_ENV})
+    for service in ("kms", "dynamodb", "comprehend"):
+        assert configs[service].max_pool_connections == 41, service
+
+
+def test_the_shared_memory_clients_pool_a_connection_per_io_thread(
+        pool_threads: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    _offline_session_managers(monkeypatch)
+    factory = acs.memory_session_manager_factory("mem-1", "us-east-1")
+    manager = factory("CA" + "0" * 32, "new")  # no prewarm: the library's own request comes first
+    for c in (manager.memory_client.gmdp_client, manager.memory_client.gmcp_client):
+        assert c.meta.config.max_pool_connections == pool_threads
+    warmed = acs.memory_session_manager_factory("mem-1", "us-east-1")
+    warmed.prewarm()
+    for service in acs.MEMORY_SERVICES:
+        config = warmed._clients.client(service).meta.config
+        assert config.max_pool_connections == pool_threads
+        assert config.user_agent_extra == "strands-agents"
 
 
 def test_client_prewarm_builds_the_shared_model_and_the_memory_clients(monkeypatch: Any, caplog: Any) -> None:
@@ -640,3 +810,68 @@ def test_the_app_starts_with_trait_settings_and_refuses_a_bad_one(offline_start:
     assert (memory._allow, memory._max_age_hours) == (["Contact"], 48)
     with pytest.raises(RuntimeError, match="^OWLBANK_WEB_ACTIVITY_MAX_AGE_HOURS must"):
         build_app_from_env({**_BRIDGE_ENV, **STRANDS_ENV, "OWLBANK_WEB_ACTIVITY_MAX_AGE_HOURS": "0"})
+
+
+def test_the_lifespan_sizes_the_default_thread_pool_from_the_environment(
+        offline_start: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model streams, tool calls and Memory writes share the loop's default pool, so the app sets
+    its size when it starts, before any start-up hook."""
+    import tac_bridge.app as app_module
+
+    sizes: list[int] = []
+    monkeypatch.setattr(app_module, "install_io_executor", lambda _loop, workers: sizes.append(workers))
+    monkeypatch.setenv("OWLBANK_BRIDGE_IO_THREADS", "96")
+    assert _health(build_app_from_env({**_BRIDGE_ENV, **STRANDS_ENV})) == {"ok": True}
+    assert sizes == [96]
+
+
+def test_the_lifespan_installs_the_pool_runs_the_hooks_then_freezes_then_reports_ready(
+        monkeypatch: pytest.MonkeyPatch, caplog: Any) -> None:
+    """The pool is the loop's default executor before the first start-up hook runs (the hook's own
+    thread work runs on it), and the freeze comes after every hook (prewarm's clients exist by
+    then) and before ``startup_complete``."""
+    import threading
+
+    from fastapi import FastAPI
+
+    import tac_bridge.app as app_module
+
+    order: list[str] = []
+    real_install = app_module.install_io_executor
+    real_freeze = app_module.freeze_startup_objects
+
+    def install(loop: Any, workers: int) -> Any:
+        order.append("pool")
+        return real_install(loop, workers)
+
+    def freeze() -> int:
+        order.append("freeze")
+        return real_freeze()
+
+    async def first() -> None:
+        name = await asyncio.to_thread(lambda: threading.current_thread().name)
+        order.append(f"hook1:{name.split('_')[0]}")
+
+    async def second() -> None:
+        order.append("hook2")
+
+    monkeypatch.setattr(app_module, "install_io_executor", install)
+    monkeypatch.setattr(app_module, "freeze_startup_objects", freeze)
+    caplog.set_level(logging.INFO)
+    lifespan = app_module._lifespan([], hosting="fargate", on_startup=[first, second])
+
+    async def main() -> None:
+        async with lifespan(FastAPI()):
+            order.append("serving")
+
+    try:
+        run(main())
+    finally:
+        import gc
+
+        gc.unfreeze()
+    assert order == ["pool", "hook1:bridge-io", "hook2", "freeze", "serving"]
+    seq = [r.getMessage() for r in caplog.records if r.name in ("tac_bridge.startup_gc", "tac_bridge.app")]
+    assert seq.index("gc_frozen") < seq.index("startup_complete")
+    (frozen,) = lines(caplog.records, "tac_bridge.startup_gc")
+    assert frozen["frozen"] > 0 and set(frozen) == {"event", "frozen", "duration_ms"}  # counts only

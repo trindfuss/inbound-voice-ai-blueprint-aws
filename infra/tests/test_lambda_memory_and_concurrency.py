@@ -25,13 +25,15 @@ def _ctx(**kv):
 
 def _functions(synth) -> dict[str, tuple[str, dict]]:
     """name -> (logical id, properties) of the app's Lambda functions, without model failover's
-    poller, the human-leg conversation sweep and the recap writer (off the call path;
-    test_model_failover_infra, test_human_leg_infra and test_recap_writer_infra cover them)."""
+    poller, the human-leg conversation sweep, the recap writer and the bridge's stop-record Lambda (off
+    the call path; test_model_failover_infra, test_human_leg_infra, test_recap_writer_infra and
+    test_bridge_stops_infra cover them)."""
     out = {}
     for _, lid, r in synth.resources("AWS::Lambda::Function"):
         handler = r["Properties"].get("Handler", "")
         if handler.startswith("lambdas.") and not handler.startswith(
-                ("lambdas.model_poller.", "lambdas.conversation_sweep.", "lambdas.recap_writer.")):
+                ("lambdas.model_poller.", "lambdas.conversation_sweep.", "lambdas.recap_writer.",
+                 "lambdas.bridge_stop_marker.")):
             out[handler.split(".")[1]] = (lid, r["Properties"])
     return out
 
@@ -260,9 +262,9 @@ def test_only_auth_service_has_an_async_config(synth_any):
     alias = [lid for lid, a in _aliases(synth_any).items() if a["FunctionName"] == {"Ref": fn}]
     cfgs = [r["Properties"] for _, _, r in synth_any.resources("AWS::Lambda::EventInvokeConfig")
             if not r["Properties"]["FunctionName"]["Ref"].startswith(
-                ("ModelPollerFn", "ConversationSweepFn", "RecapWriterFn"))]
+                ("ModelPollerFn", "ConversationSweepFn", "RecapWriterFn", "BridgeStopMarkerFn"))]
     # The poller and the sweep are never retried (scheduled); the recap writer's one retry is
-    # test_recap_writer_infra's.
+    # test_recap_writer_infra's, the stop-record Lambda's test_bridge_stops_infra's.
     assert len(cfgs) == 1 and cfgs[0]["FunctionName"] == {"Ref": fn} and alias
 
 

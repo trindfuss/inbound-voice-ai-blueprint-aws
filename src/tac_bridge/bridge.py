@@ -154,6 +154,29 @@ Per prompt:
     sent. Keypad work is cancelled when the session ends. One
     ``keypad_action`` line per action (``action`` and ``keys``, a count); a digit is never logged,
     journaled, traced or given to the agent.
+16. **Planned stop** (:meth:`Bridge.relocate_all`, run before uvicorn closes the sockets): each
+    call with a live socket waits for its running turn and sends (at most
+    :data:`RELOCATE_TURN_WAIT_S`, then the turn is cut), then gets hand-off reason ``relocate`` and
+    an empty send, so TAC sends ``last: true`` and the ``end``; the front door reconnects it at
+    once to a task that is not stopping. A call with its own hand-off pending keeps it. It runs
+    when the drain begins (the stop watch, which repeats the run every few seconds
+    until the process stops) and again at the stop signal; a session is handed over at most once.
+    A hand-over that fails before any ``end`` went out gives the session back (served again,
+    retried by a later run). A session that opens while the hand-over is open is relocated at
+    once: from any run's start until a watcher check fails the gates (no healthy peer, or this
+    task's own target not yet draining), at a pass that defers or at one with nothing pending
+    (:meth:`Bridge.pause_handover`; one made during a stop-signal run takes effect when that run
+    ends, unless a watcher run opens the hand-over again first); while it is
+    closed a new session waits for the watcher's next pass, which runs the same gates. A session
+    that opens while a watcher check is in flight goes on the previous decision (at most one
+    check, ``peer_check.CHECK_TIMEOUT_S``). Its
+    deadline is the late budget, or the latest deadline of the running runs if later. The
+    watcher's :meth:`Bridge.mark_stopping` records only the drain's end: with it known, no watcher run and no
+    such session's hand-over is given a deadline later than :data:`DRAIN_MARGIN_S` before it
+    (:func:`stop_pass_deadline`). A run waits for, counts and cancels only the hand-overs whose
+    deadline is no later than its own; one with a later deadline is bounded by that deadline.
+    ``stop_handover``, ``relocate`` and ``relocate_failed`` lines carry the trigger, counts,
+    outcomes, causes and error classes only.
 
 The token never reaches the model: it is held only as ``sealed_token`` in
 call state, unsealed in memory for one bank-tool call, never cached, logged or
@@ -184,7 +207,7 @@ from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, NamedTuple, Protocol, runtime_checkable
 
 from owlbank import agent_prompt, callstate, obs, segments, sensitive, untrusted, ws_nonce
 from owlbank import keypad as keypads
@@ -259,6 +282,7 @@ from tac_bridge.masking import (
     speech_end_chars,
 )
 from tac_bridge.silence import AGENT, Expiry, SilenceWatch
+from tac_bridge.threads import io_threads
 
 log = logging.getLogger(__name__)
 
@@ -443,8 +467,11 @@ class LambdaBackendClient:
     def _lambda(self) -> Any:
         if self._client is None:
             import boto3  # noqa: PLC0415
+            from botocore.config import Config  # noqa: PLC0415
 
-            self._client = boto3.client("lambda", region_name=self._region)
+            # Tool calls run on the bridge's I/O threads: one pooled connection per thread.
+            self._client = boto3.client("lambda", region_name=self._region,
+                                        config=Config(max_pool_connections=io_threads()))
         return self._client
 
     def _invoke(self, payload: bytes, op: str = "?") -> dict[str, Any]:
@@ -1075,6 +1102,53 @@ PLAYING_GREETING = "greeting"
 PLAYING_AGENT = "agent"
 #: ``silence_timing`` modes. ``speaker_events`` is logged at the session's first
 #: recognised speaker event; ``estimate`` at the end of a session that had none.
+#: Planned-stop hand-over (:meth:`Bridge.relocate_all`): the hand-off reason, and its ``tool``,
+#: on which the front door reconnects the call at once. Not a tool the model can call.
+RELOCATE = "relocate"
+#: How long the hand-over waits for a call's running turn and sends before it cuts them.
+RELOCATE_TURN_WAIT_S = 60.0
+#: Kept back from the deadline for taking the call's lock and sending the ``end`` once the turn
+#: wait is over (at most a third of the time left).
+RELOCATE_SEND_RESERVE_S = 5.0
+#: ``relocate_all`` returns at least this long before its deadline.
+RELOCATE_RETURN_MARGIN_S = 0.05
+#: The budget of a session that opens on a stopping process outside a ``relocate_all`` run: room
+#: for TAC to attach its conversation (``BridgeConfig.session_wait_s``, 12 s by default) and then
+#: the send reserve.
+RELOCATE_LATE_BUDGET_S = 20.0
+#: A stop hand-over's deadline is at least this long before the drain's end, so a turn is cut and
+#: the call handed over rather than the load balancer closing the socket.
+DRAIN_MARGIN_S = 5.0
+RelocateOutcome = Literal["relocated", "skipped", "failed"]
+#: What started a ``relocate_all`` run: the stop watch seeing the task's stop record
+#: (the drain begins), or the stop signal (SIGTERM, the backstop).
+RelocateTrigger = Literal["stop_record", "stop_signal"]
+
+
+def stop_pass_deadline(now: float, budget: float, drain_end: float | None) -> float:
+    """The deadline of a stop hand-over that starts at ``now`` with ``budget`` seconds: ``now +
+    budget``, and with the drain's end known (``drain_end``, a ``time.monotonic()`` value) no later
+    than :data:`DRAIN_MARGIN_S` before it. A hand-over that starts with less than the send reserve
+    left before that still gets the reserve (or its whole budget, if smaller), so it still tries the
+    send: the drain's end is an estimate from ECS's stop time and the target group's drain, and the
+    wall clock it is converted with can be off by a little."""
+    deadline = now + budget
+    if drain_end is None:
+        return deadline
+    return max(min(deadline, drain_end - DRAIN_MARGIN_S), now + min(budget, RELOCATE_SEND_RESERVE_S))
+
+
+class RelocateResult(NamedTuple):
+    """What one ``relocate_all`` run accounted for, and ``remaining``: the open sessions, after
+    it, that are neither handed over nor ending on an ``end`` already sent (a hand-over still
+    running counts as remaining). The end line logs it; a watcher pass runs ``relocate_all`` only while
+    :meth:`Bridge.relocate_remaining`, the same count, is above 0."""
+
+    calls: int
+    relocated: int
+    skipped: int
+    failed: int
+    remaining: int
 TIMING_SPEAKER_EVENTS = "speaker_events"
 TIMING_ESTIMATE = "estimate"
 
@@ -1132,6 +1206,39 @@ class _CallSpeech:
     #: A ``prompt`` has reached TAC on this socket. Before that TAC 2.5.0 has no conversation for the
     #: socket and ignores an ``interrupt`` (no cancel, no acknowledgement, no ``on_interrupt``).
     prompted: bool = False
+    #: The planned-stop hand-over has claimed this session (:meth:`Bridge._relocate`): a turn that
+    #: starts after it calls no model. A hand-over that ends without an ``end`` going out clears it.
+    relocated: bool = False
+    #: The planned-stop hand-over task for this session, once one has started: while it runs no
+    #: second one starts (:meth:`Bridge.relocate_all` may run twice).
+    relocation: asyncio.Task[RelocateOutcome] | None = field(default=None, repr=False)
+
+
+@dataclass(eq=False, slots=True)
+class _RelocateRun:
+    """One running :meth:`Bridge.relocate_all` run: its deadline, what started it, and the
+    hand-overs it counts, waits for and, at its deadline, cancels (each with a deadline no later
+    than the run's)."""
+
+    deadline: float
+    trigger: RelocateTrigger
+    tasks: set[asyncio.Task[RelocateOutcome]] = field(default_factory=set)
+
+
+@dataclass(slots=True)
+class _RelocateClaim:
+    """What a planned-stop hand-over changed on its session, so that one ending without an ``end``
+    out can give the session back (:meth:`Bridge._relocate_restore`)."""
+
+    #: The silence watch was counting when the hand-over stopped it, and its input count then.
+    watch_counting: bool = False
+    watch_input_epoch: int = 0
+    #: The session whose pending hand-off the hand-over set, and that hand-off object.
+    context: Any = None
+    handoff: Any = None
+    #: The session's ``handoff`` flag and traced hand-off tool before the hand-over set them.
+    had_handoff: bool = False
+    tool: str | None = None
 
 
 @dataclass(slots=True)
@@ -1441,6 +1548,26 @@ class Bridge:
         #: ``end``): cancelled when the session starts or ends. Not in ``_tasks``: ``wait_idle``
         #: never waits for them.
         self._keypad_tasks: dict[str, set[asyncio.Task[Any]]] = {}
+        #: Planned stop: whether a session that opens is relocated at once. Opened by every
+        #: :meth:`relocate_all` run; closed by :meth:`pause_handover` when a watcher pass defers, or
+        #: when a pass with nothing pending checks and finds no healthy peer or this task's target
+        #: not yet draining. While a stop-signal run is running such a deferral is kept in
+        #: ``_pause_after_signal`` and closes the hand-over when the last stop-signal run ends,
+        #: unless a later run opens it first. So a new session is never handed over before a run
+        #: the gates let through, nor after a check that failed them, except during the stop
+        #: signal's run. The deadline is the latest running run's or the late budget; the drain's
+        #: end, when the watcher knows it, bounds late hand-overs.
+        self._handover_open = False
+        self._pause_after_signal = False
+        self._drain_end: float | None = None
+        #: Relocations not yet accounted for, each with its deadline, and every one started by this
+        #: stop.
+        self._relocations: dict[asyncio.Task[RelocateOutcome], float] = {}
+        self._handover_tasks: list[asyncio.Task[RelocateOutcome]] = []
+        #: The ``relocate_all`` runs still running, oldest first, and the run that counts each
+        #: relocation: one at most, and only one whose deadline is at or after the relocation's.
+        self._runs: list[_RelocateRun] = []
+        self._relocation_run: dict[asyncio.Task[RelocateOutcome], _RelocateRun] = {}
 
     @property
     def keypad_enabled(self) -> bool:
@@ -1544,9 +1671,23 @@ class Bridge:
             watch = SilenceWatch()
             self._silence_configure(watch)
             first_session = self._first_session.pop(call_sid, None)
-            self._speech[call_sid] = _CallSpeech(watch, first_session=first_session)
+            speech = self._speech[call_sid] = _CallSpeech(watch, first_session=first_session)
             emit(log, logging.INFO, "ws_session_start")
             self._trace_session_start(call_sid, first_session)
+            if self._handover_open:
+                # The socket reached this process before the load balancer stopped sending it new
+                # ones, and the last run's gates let a hand-over through: hand it over at once.
+                # While the hand-over is closed (a pass deferred: no healthy peer, or this task
+                # still in the load balancer's rotation) the session waits for the watcher's next
+                # pass instead. The session gets the late budget, or the latest deadline of the runs
+                # still running if later, so a short watcher run starting during the stop signal's
+                # run does not shorten it; a run whose deadline is at or after the session's counts
+                # it and cancels it at that deadline, any other leaves it to its own. If it fails it
+                # is given back and the watcher's next run retries it.
+                now = time.monotonic()
+                deadline = max(max((run.deadline for run in self._runs), default=now),
+                               stop_pass_deadline(now, RELOCATE_LATE_BUDGET_S, self._drain_end))
+                self._spawn_relocate(call_sid, speech, deadline)
 
     def session_end(self, call_sid: str, reason: str, close_code: int | None = None) -> None:
         session = self._sessions.pop(call_sid, None) or _Session(started=time.monotonic())
@@ -1929,6 +2070,8 @@ class Bridge:
                 if keypad is not None and self._keypad_refuse(call_sid, context):
                     keypad.refused = True
                     return
+                if speech is not None and speech.relocated:
+                    return  # the session is being handed over (relocate_all): no model call
                 session = self._session(call_sid)
                 stats = _TurnStats(number=session.turns + 1, started=time.monotonic(),
                                    prompt=message is not None)
@@ -3568,6 +3711,362 @@ class Bridge:
             if not running:
                 return
             await asyncio.wait(running)
+
+    # ------------------------------------------------------------------ planned stop: hand-over
+
+    def mark_stopping(self, drain_end: float | None = None) -> None:
+        """The task is stopping (the watcher saw ECS's stop decision): record ``drain_end`` (a
+        ``time.monotonic()`` value; None when unknown keeps what is known), which bounds the
+        deadlines of the watcher's runs and of late hand-overs (:func:`stop_pass_deadline`). It
+        hands nothing over by itself: a session that opens is relocated at once only after a run
+        has opened the hand-over (:meth:`session_start`)."""
+        if drain_end is not None:
+            self._drain_end = drain_end
+
+    def handover_open(self) -> bool:
+        """Whether a session that opens now is relocated at once (see :meth:`pause_handover`)."""
+        return self._handover_open
+
+    def stop_signal_running(self) -> bool:
+        """Whether a stop-signal :meth:`relocate_all` run is running (the hand-over then stays
+        open whatever the watcher's checks find)."""
+        return any(run.trigger == "stop_signal" for run in self._runs)
+
+    def pause_handover(self) -> None:
+        """A watcher check failed the gates (no healthy peer, or this task's own target not yet
+        draining), at a pass that deferred or at one with nothing pending: until the next run, a
+        session that opens is not relocated at once but waits for the watcher's next pass, which
+        checks again. While a stop-signal run is running the process is closing, so a session that
+        opens then is still handed over at once whatever the watcher's gate says; the deferral
+        takes effect when the last stop-signal run ends, unless a watcher run opens the hand-over
+        again before that."""
+        if self.stop_signal_running():
+            self._pause_after_signal = True
+            return
+        self._handover_open = False
+
+    def stop_pass_deadline(self, budget: float) -> float:
+        """The deadline of a hand-over run starting now with ``budget`` seconds, bounded by the drain's
+        end given to :meth:`mark_stopping` (:func:`stop_pass_deadline`)."""
+        return stop_pass_deadline(time.monotonic(), budget, self._drain_end)
+
+    async def relocate_all(self, deadline: float, *, trigger: RelocateTrigger = "stop_signal",
+                           repeat: bool = False) -> RelocateResult:
+        """Hand every call this process holds back to the front door with a ``relocate`` hand-off,
+        before uvicorn closes the sockets on a planned stop. ``deadline`` is a ``time.monotonic()``
+        value; this returns before it (at least :data:`RELOCATE_RETURN_MARGIN_S` early), cancelling
+        any relocation it still counts then. Each run opens the hand-over: until a watcher check
+        fails the gates (:meth:`pause_handover`: a pass that defers, or one with nothing pending
+        that finds no healthy peer or this task's target not yet draining; during a stop-signal
+        run it takes effect only when the last such run ends, unless a watcher run opens the
+        hand-over again first), a session that opens is relocated at once
+        (:meth:`session_start`). Never raises for one call's failure.
+
+        It runs more than once on a stop behind the load balancer: when the stop watch
+        sees the drain begin (``trigger="stop_record"``), again from the watcher every few seconds
+        until the process stops (``repeat=True``: the load balancer closes at the drain's end any
+        socket still open, and the stop signal comes only after that), and at the stop signal. A
+        session is handed over at most once (:meth:`_relocate_due`), so a later run starts
+        hand-overs only for sessions that opened since, or whose earlier hand-over sent nothing,
+        and waits, within its own deadline, for hand-overs still running (it does not cancel them
+        at its start).
+
+        Logs ``stop_handover`` at the start (``trigger``, ``calls`` held) and the end (``trigger``,
+        and for the relocations this run accounted for, ``calls``, ``relocated``, ``skipped`` and
+        ``failed``, then ``remaining``): counts only. A run accounts only for hand-overs whose
+        deadline is no later than its own: those it started, those that sessions opening while it
+        runs started, and those still running when it started (taken over from an earlier run).
+        Each hand-over is counted by at most one run; one with a later deadline is left running,
+        bounded by its own deadline or taken over by a later run whose deadline is at or past it,
+        so a short run never cuts a longer one's hand-overs. A repeat run with nothing to start or
+        wait for logs its pair at DEBUG, so a quiet drain adds no INFO lines. The end line is
+        logged, and the run's leftover hand-overs cancelled, also when the run itself is cancelled
+        (shutdown, or the before-close budget)."""
+        self._handover_open = True
+        if trigger != "stop_signal":
+            # A watcher run goes only on a check that passed: it supersedes an earlier deferral.
+            self._pause_after_signal = False
+        started = time.monotonic()
+        calls = list(self._speech.items())
+        run = _RelocateRun(deadline, trigger)
+        for task, until in list(self._relocations.items()):
+            if until <= deadline:
+                self._count_in(run, task)  # an earlier run still waiting no longer counts or cancels it
+        mine = run.tasks
+        due = [(call_sid, speech) for call_sid, speech in calls if self._relocate_due(speech)]
+        level = logging.DEBUG if repeat and not due and not mine else logging.INFO
+        emit(log, level, "stop_handover", phase="start", trigger=trigger, calls=len(calls))
+        self._runs.append(run)
+        counts: dict[RelocateOutcome, int] = {"relocated": 0, "skipped": 0, "failed": 0}
+        try:
+            for call_sid, speech in due:
+                self._spawn_relocate(call_sid, speech, deadline)
+            end = deadline - RELOCATE_RETURN_MARGIN_S
+            while running := {task for task in mine if not task.done()}:
+                remaining = end - time.monotonic()
+                if remaining <= 0:
+                    break
+                # A timer may fire a little early (uvloop): the loop waits again for what is left.
+                await asyncio.wait(running, timeout=remaining)
+        finally:
+            self._runs.remove(run)
+            if self._pause_after_signal and not self.stop_signal_running():
+                # A watcher check failed the gates during the stop signal's run: from here a new
+                # session waits for the watcher's next pass, as after any deferral.
+                self._pause_after_signal = False
+                self._handover_open = False
+            for task in mine:
+                if task.done() and not task.cancelled():
+                    counts[task.result()] += 1  # _relocate returns its outcome for every Exception
+                else:
+                    counts["failed"] += 1
+                    task.cancel()  # past the deadline (or this run cancelled): uvicorn's close takes over
+                # Accounted for here: a run that starts before the cancel (or the done callback)
+                # has run must not take it over and count it again.
+                self._relocations.pop(task, None)
+                self._relocation_run.pop(task, None)
+            left = self._relocate_remaining()
+            emit(log, level, "stop_handover", phase="end", trigger=trigger, calls=len(mine),
+                 duration_ms=round((time.monotonic() - started) * 1000, 1), remaining=left, **counts)
+        return RelocateResult(calls=len(mine), remaining=left, **counts)
+
+    def _count_in(self, run: _RelocateRun, task: asyncio.Task[RelocateOutcome]) -> None:
+        """Make ``run`` the one run that counts ``task``, taking it from the run that did."""
+        previous = self._relocation_run.get(task)
+        if previous is not None:
+            previous.tasks.discard(task)
+        run.tasks.add(task)
+        self._relocation_run[task] = run
+
+    def relocate_remaining(self) -> int:
+        """Open sessions a stop hand-over has still to move (see ``_relocate_remaining``)."""
+        return self._relocate_remaining()
+
+    def _relocate_remaining(self) -> int:
+        """Open sessions not yet handed over: with no ``end`` out, and not ``relocated`` or with a
+        hand-over still running (which may yet give the session back, a cancelled one too)."""
+        return sum(1 for speech in self._speech.values()
+                   if not speech.end_out and (not speech.relocated or (
+                       speech.relocation is not None and not speech.relocation.done())))
+
+    @staticmethod
+    def _relocate_due(speech: _CallSpeech) -> bool:
+        """Whether a ``relocate_all`` run starts a hand-over for this session record.
+
+        A session is handed over at most once per process. Not while its hand-over runs
+        (``relocation``), and not once a hand-over has claimed it (``relocated``): from there it
+        may have sent the ``end``, or is closing. A hand-over that ends without an ``end`` going out
+        (no socket yet, a hand-off of its own pending, the lock or the send timing out, the send
+        failing, ``EndNotSent``, cancelled at an earlier run's deadline) leaves ``relocated`` unset
+        or clears it (:meth:`_relocate_restore`), so a later run may try again. The rule is per
+        session record, not per call SID: a call that reconnects onto this process opens a new
+        session with a new record, which is handed over too (at once, by :meth:`session_start`)."""
+        task = speech.relocation
+        return not speech.relocated and (task is None or task.done())
+
+    def _spawn_relocate(self, call_sid: str, speech: _CallSpeech, deadline: float) -> None:
+        with obs.call_context(call_sid, component="bridge"):
+            task = asyncio.create_task(self._relocate(call_sid, speech, deadline))  # copies the call SID
+        speech.relocation = task
+        self._relocations[task] = deadline
+        self._handover_tasks.append(task)
+        # The latest running run that may cut it counts it; with a deadline past every run's the
+        # hand-over is bounded by its own deadline alone.
+        run = next((run for run in reversed(self._runs) if deadline <= run.deadline), None)
+        if run is not None:
+            self._count_in(run, task)
+        task.add_done_callback(self._relocation_done)
+
+    def _relocation_done(self, task: asyncio.Task[RelocateOutcome]) -> None:
+        self._relocations.pop(task, None)
+
+    async def _relocate(self, call_sid: str, speech: _CallSpeech, deadline: float) -> RelocateOutcome:
+        """One call's hand-over: its outcome, never an exception. A failure is logged
+        ``relocate_failed`` (WARNING, the error class only) and the other calls go on."""
+        try:
+            return await self._relocate_call(call_sid, speech, deadline)
+        except asyncio.CancelledError:
+            emit(log, logging.WARNING, "relocate_failed", error_class="CancelledError",
+                 decision="left_to_shutdown")
+            raise
+        except Exception as exc:  # noqa: BLE001 - one call's failure never stops the others
+            emit(log, logging.WARNING, "relocate_failed", error_class=type(exc).__name__,
+                 decision="continue_with_other_calls")
+            return "failed"
+
+    async def _relocate_call(self, call_sid: str, speech: _CallSpeech, deadline: float) -> RelocateOutcome:
+        started = time.monotonic()
+        context = await self._relocate_socket(call_sid, speech, deadline)
+        if context is None:
+            return self._relocate_skipped("no_socket")
+        # Let a running turn (and TAC's ``last``/``end`` after it) finish, bounded.
+        left = deadline - time.monotonic()
+        bound = max(0.0, min(RELOCATE_TURN_WAIT_S, left - min(RELOCATE_SEND_RESERVE_S, left / 3)))
+        timed_out = False
+        if not self._stream_done_now(context) or self._sending(speech):
+            try:
+                await asyncio.wait_for(self._turn_settled(context, speech), bound)
+            except TimeoutError:
+                timed_out = True
+        if self._speech.get(call_sid) is not speech:
+            return self._relocate_skipped("session_ended")
+        if speech.end_out or getattr(context, "pending_handoff_data", None) is not None:
+            # The session's own hand-off (step-up, escalation, end of call, keypad) completes instead;
+            # a turn still holding for its last words sends its ``end`` itself, so it is not cut.
+            return self._relocate_skipped("pending_handoff")
+        # From here a turn that takes the lock calls no model: one the caller starts while this
+        # waits for the lock would otherwise hold it past the budget. Unless the hand-over ends with
+        # an ``end`` out, the session is given back on the way out, whatever ended it (a timeout, a
+        # failed send, cancellation), so the caller is served again and a later run may retry.
+        speech.relocated = True
+        claim = _RelocateClaim()
+        outcome: RelocateOutcome | None = None
+        try:
+            cut = self._cut_turn(context, speech) if timed_out else False
+            lock = self._locks.get(call_sid)
+            if lock is None:
+                outcome = self._relocate_skipped("session_ended")
+                return outcome
+            held = False
+            if lock.locked() and not timed_out:
+                # A turn took the lock between the wait and the flag: give it what is left of the
+                # turn wait, then cut it, as for a turn that ran out.
+                left = deadline - time.monotonic()
+                bound = max(0.0, min(RELOCATE_TURN_WAIT_S - (time.monotonic() - started),
+                                     left - min(RELOCATE_SEND_RESERVE_S, left / 3)))
+                try:
+                    await asyncio.wait_for(lock.acquire(), bound)
+                    held = True
+                except TimeoutError:
+                    timed_out = True
+                    cut = self._cut_turn(context, speech)
+            if not held:
+                await asyncio.wait_for(lock.acquire(),
+                                       max(0.0, deadline - time.monotonic() - RELOCATE_RETURN_MARGIN_S))
+            try:
+                outcome = await self._relocate_locked(call_sid, speech, deadline, claim, cut=cut,
+                                                      timed_out=timed_out, started=started)
+            finally:
+                lock.release()
+            return outcome
+        finally:
+            if outcome != "relocated":
+                self._relocate_restore(call_sid, speech, claim)
+
+    def _relocate_restore(self, call_sid: str, speech: _CallSpeech, claim: _RelocateClaim) -> None:
+        """A hand-over that claimed the session ended without relocating it. If no ``end`` went out
+        on the session (``end_out``: neither the ``relocate`` end nor one of its own), give the
+        session back: clear ``relocated`` so the caller's turns call the model again and a later run
+        may retry; take back the ``relocate`` hand-off if it is still the one pending; and resume
+        the silence wait the hand-over stopped, if no turn or caller input has come since (a turn
+        that ran meanwhile armed the watch its own way). A cut turn stays cut, and keys the
+        hand-over dropped stay dropped. With an ``end`` out the session is ending: it stays
+        claimed."""
+        if speech.end_out or not speech.relocated:
+            return
+        speech.relocated = False
+        context = claim.context
+        if context is not None and getattr(context, "pending_handoff_data", None) is claim.handoff:
+            context.pending_handoff_data = None
+            speech.handoff = claim.had_handoff
+            if self.tracing is not None:  # the traced hand-off tool exists only with tracing on
+                if claim.tool is None:
+                    self._handoff_tools.pop(call_sid, None)
+                else:
+                    self._handoff_tools[call_sid] = claim.tool
+        if (claim.watch_counting and speech.watch.input_epoch == claim.watch_input_epoch
+                and self._speech.get(call_sid) is speech):
+            speech.watch.resume()
+            self._silence_reschedule(call_sid)
+
+    async def _relocate_locked(self, call_sid: str, speech: _CallSpeech, deadline: float,
+                               claim: _RelocateClaim, *, cut: bool, timed_out: bool,
+                               started: float) -> RelocateOutcome:
+        if self._speech.get(call_sid) is not speech:
+            return self._relocate_skipped("session_ended")
+        live, has_socket = self._session_for_call(call_sid)
+        if live is None or not has_socket:
+            return self._relocate_skipped("no_socket")
+        if speech.end_out:
+            return self._relocate_skipped("pending_handoff")
+        remaining = max(0.0, deadline - time.monotonic() - RELOCATE_RETURN_MARGIN_S)
+        if getattr(live, "pending_handoff_data", None) is not None:
+            if cut:  # the turn this cut set it and can no longer send its end: TAC sends it now
+                await asyncio.wait_for(self._send(live, ""), remaining)
+            return self._relocate_skipped("pending_handoff")
+        speech.relocated = True  # a turn that starts from here calls no model
+        if speech.handle is not None:  # no silence repeat or action on a session being handed over
+            speech.handle.cancel()
+            speech.handle = None
+        claim.watch_counting = speech.watch.counting
+        speech.watch.disarm()
+        claim.watch_input_epoch = speech.watch.input_epoch
+        self._keypad_forget(call_sid, cause="relocate")
+        claim.had_handoff = speech.handoff
+        claim.tool = self._handoff_tools.get(call_sid) if self.tracing is not None else None
+        self._set_handoff(live, call_sid, {"reason": RELOCATE, "tool": RELOCATE})
+        claim.context, claim.handoff = live, live.pending_handoff_data
+        await asyncio.wait_for(self._send(live, ""), remaining)  # TAC: ``last: true``, then the ``end``
+        if getattr(live, "pending_handoff_data", None) is not None:
+            # TAC found no socket, or the socket closed under the send (it logs and returns).
+            emit(log, logging.WARNING, "relocate_failed", error_class="EndNotSent",
+                 decision="continue_with_other_calls")
+            return "failed"
+        emit(log, logging.INFO, "relocate", outcome="relocated", turn_wait_timed_out=timed_out,
+             turn_cut=cut, duration_ms=round((time.monotonic() - started) * 1000, 1))
+        await asyncio.wait_for(self._append(call_sid, {"type": "handoff", "tool": RELOCATE, "reason": RELOCATE,
+                                                       "outcome": "requested"}),
+                               max(0.0, deadline - time.monotonic() - RELOCATE_RETURN_MARGIN_S))
+        return "relocated"
+
+    @staticmethod
+    def _relocate_skipped(cause: str) -> RelocateOutcome:
+        emit(log, logging.INFO, "relocate", outcome="skipped", cause=cause)
+        return "skipped"
+
+    async def _relocate_socket(self, call_sid: str, speech: _CallSpeech, deadline: float) -> Any | None:
+        """The call's live TAC session with a socket. A session that has just opened (TAC still
+        looking up its conversation, up to ``session_wait_s`` after its start) is waited for, within
+        the deadline; ``None`` if there is none."""
+        context, has_socket = self._session_for_call(call_sid)
+        if has_socket:
+            return context
+        session = self._sessions.get(call_sid)
+        if session is None:
+            return None
+        left = deadline - time.monotonic()
+        until = min(session.started + self._cfg.session_wait_s,
+                    deadline - min(RELOCATE_SEND_RESERVE_S, left / 3))
+        while time.monotonic() < until:
+            await asyncio.sleep(self._cfg.session_poll_s)
+            if self._speech.get(call_sid) is not speech:
+                return None
+            context, has_socket = self._session_for_call(call_sid)
+            if has_socket:
+                return context
+        return None
+
+    async def _turn_settled(self, context: Any, speech: _CallSpeech) -> None:
+        await self._stream_done(context)
+        await self._sends_done(speech)
+
+    def _cut_turn(self, context: Any, speech: _CallSpeech) -> bool:
+        """The turn wait ran out: cancel the turn TAC is streaming and the session's other sends,
+        so the call's lock comes free for the hand-over (a relocate beats uvicorn's 1012 close).
+        Whether anything was cancelled."""
+        current = asyncio.current_task()
+        tasks: set[asyncio.Task[Any]] = set()
+        state = tac_stream_state(self.voice, context.conversation_id)
+        stream = getattr(state, "stream_task", None)
+        if isinstance(stream, asyncio.Task):
+            tasks.add(stream)
+        tasks.update(task for done, task in speech.sends.items() if task is not None and not done.done())
+        cut = False
+        for task in tasks:
+            if task is not current and not task.done():
+                task.cancel()
+                cut = True
+        return cut
 
     def _keypad_schedule(self, call_sid: str, buffer: keypads.KeypadBuffer, now: float, due: float) -> None:
         """One wake-up per call at the open entry's due time. A wake-up set for an entry that was

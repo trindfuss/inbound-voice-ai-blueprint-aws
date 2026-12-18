@@ -154,6 +154,16 @@ def synth_bpa_account(tmp_path_factory) -> Synth:
     return _synth(tmp_path_factory, "bpa-account", {"s3PublicAccessBlockMode": "account"})
 
 
+#: The autoscaling variant's context: CloudFront mode (the default) with ``bridgeMaxTasks`` set.
+AUTOSCALE_CONTEXT = {"bridgeDesiredCount": 2, "bridgeMaxTasks": 4}
+
+
+@pytest.fixture(scope="session")
+def synth_autoscale(tmp_path_factory) -> Synth:
+    """Bridge autoscaling on: 2 to 4 tasks, the default CPU target and the 20-minute drain."""
+    return _synth(tmp_path_factory, "autoscale", AUTOSCALE_CONTEXT)
+
+
 @pytest.fixture(scope="session")
 def synth_tuned(tmp_path_factory) -> Synth:
     """Latency knobs set: 2048 MB for the critical-path three, 3 provisioned executions."""
@@ -222,11 +232,13 @@ def synth_agentcore_public_prod(tmp_path_factory) -> Synth:
     return _synth_agentcore(tmp_path_factory, "public", "prod")
 
 
-#: The four Fargate context sets (``test_fargate_snapshot.CONTEXT_SETS``) and ``agentcore`` x {vpc, public}
-#: x {dev, prod-with-ack}: every context the AgentCore hosting security matrix covers.
+#: The four Fargate context sets (``test_fargate_snapshot.CONTEXT_SETS``), the Fargate autoscaling
+#: variant, and ``agentcore`` x {vpc, public} x {dev, prod-with-ack}: every context the AWS-defaults
+#: and cdk-nag matrix covers.
 MATRIX = {
     "fargate-default": "synth_default", "fargate-custom-domain": "synth_domain",
     "fargate-bpa-account": "synth_bpa_account", "fargate-prod-domain": "synth_prod",
+    "fargate-autoscaling": "synth_autoscale",
     "agentcore-vpc-dev": "synth_agentcore_vpc_dev", "agentcore-public-dev": "synth_agentcore_public_dev",
     "agentcore-vpc-prod": "synth_agentcore_vpc_prod", "agentcore-public-prod": "synth_agentcore_public_prod",
 }

@@ -436,7 +436,9 @@ def test_nag_clean(fixture, request):
 
 def test_pitr_ack_has_a_reason(synth_default):
     acks = [a for a in synth_default.acks if a[1] == "AwsSolutions-DDB3"]
-    assert [a[0] for a in acks] == ["OwlBankData/ModelstatsTable"]
+    # The bridge's stop-record table has its own (test_bridge_stops_infra).
+    assert sorted(a[0] for a in acks) == ["OwlBankData/BridgestopsTable", "OwlBankData/ModelstatsTable"]
+    assert all(len(a[2]) > 40 for a in acks)
 
 
 def test_settings_table_documents_the_switch():

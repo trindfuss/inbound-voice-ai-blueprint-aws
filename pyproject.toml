@@ -29,21 +29,21 @@ bridge = [
     "boto3>=1.43.99",
     "tzdata>=2025.2",
     "strands-agents==1.61.0",
-    "bedrock-agentcore==1.24.1",
+    "bedrock-agentcore==1.30.0",
     "mcp-proxy-for-aws==1.7.0",
     # The self-signed certificate the bridge serves TLS with on its container port.
     "cryptography>=50.0.2",
     # OpenTelemetry, at the version Strands locks.
-    "opentelemetry-exporter-otlp-proto-http==1.45.1",
-    "opentelemetry-exporter-otlp-proto-common==1.45.1",
+    "opentelemetry-exporter-otlp-proto-http==1.45.2",
+    "opentelemetry-exporter-otlp-proto-common==1.45.2",
     "opentelemetry-sdk-extension-aws==2.1.0",
     "opentelemetry-propagator-aws-xray==1.0.2",
-    "opentelemetry-instrumentation-botocore==0.66b1",
+    "opentelemetry-instrumentation-botocore==0.66b2",
 ]
 # The front door's observability Lambda layer: SDK, OTLP protobuf encoder, X-Ray IDs and propagator.
 lambda-otel = [
-    "opentelemetry-sdk==1.45.1",
-    "opentelemetry-exporter-otlp-proto-common==1.45.1",
+    "opentelemetry-sdk==1.45.2",
+    "opentelemetry-exporter-otlp-proto-common==1.45.2",
     "opentelemetry-sdk-extension-aws==2.1.0",
     "opentelemetry-propagator-aws-xray==1.0.2",
 ]

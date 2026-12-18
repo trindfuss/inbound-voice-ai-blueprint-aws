@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from owlbank_infra.bridge_stops import DLQ_KEY_SID
 from test_synth_and_nag import _nag_report
 
 DATA = "OwlBankData"
@@ -70,11 +71,14 @@ def test_rule_pattern_and_target(case):
     assert target["Arn"] == {"Ref": _topic_id(tpl)}
     # SNS takes a resource policy, not a role (no RoleArn, so no extra IAM role).
     assert "RoleArn" not in target
-    # No other rule anywhere in the app, but model failover's poller schedule (on with the default list).
-    others = [(s, lid) for s, lid, _ in synth.resources("AWS::Events::Rule") if s != DATA]
-    assert others == ([("OwlBankCompute", others[0][1])] if synth.cfg.failover_on else [])
-    if others:
-        assert others[0][1].startswith("ModelPollerSchedule")
+    # No other rule anywhere in the app, but model failover's poller schedule (on with the default list)
+    # and, with Fargate, the bridge's ECS task-event rule.
+    others = sorted((s, lid.rstrip("0123456789ABCDEF")) for s, lid, _ in synth.resources("AWS::Events::Rule")
+                    if s != DATA)
+    want = [("OwlBankCompute", "ModelPollerSchedule")] if synth.cfg.failover_on else []
+    if not synth.cfg.is_agentcore:
+        want.append(("OwlBankBridge", "BridgeStopRule"))
+    assert others == sorted(want)
     assert [s for s, _, _ in synth.resources("AWS::Events::Rule")].count(DATA) == 1
 
 
@@ -100,7 +104,9 @@ def test_key_policy_allows_events_only_for_this_rule(case):
     stage, synth = case
     tpl = synth.templates[DATA]
     _, key = _only(tpl, "AWS::KMS::Key", "DataKey")
-    events = _events_statements(key["Properties"]["KeyPolicy"]["Statement"])
+    # With Fargate the key also has the bridge stop rule's dead-letter statement (test_bridge_stops_infra).
+    events = [st for st in _events_statements(key["Properties"]["KeyPolicy"]["Statement"])
+              if st.get("Sid") != DLQ_KEY_SID]
     assert events == [{
         "Sid": "AllowBedrockLoggingRuleToEncryptedTopic",
         "Effect": "Allow",

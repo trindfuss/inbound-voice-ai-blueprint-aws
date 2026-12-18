@@ -489,6 +489,65 @@
    },
    "Type": "AWS::Events::Rule"
   },
+  "BridgestopsTableA79D95B2": {
+   "DeletionPolicy": "Retain",
+   "Properties": {
+    "AttributeDefinitions": [
+     {
+      "AttributeName": "task_id",
+      "AttributeType": "S"
+     }
+    ],
+    "BillingMode": "PAY_PER_REQUEST",
+    "DeletionProtectionEnabled": true,
+    "KeySchema": [
+     {
+      "AttributeName": "task_id",
+      "KeyType": "HASH"
+     }
+    ],
+    "SSESpecification": {
+     "KMSMasterKeyId": {
+      "Fn::GetAtt": [
+       "DataKey17AFBB84",
+       "Arn"
+      ]
+     },
+     "SSEEnabled": true,
+     "SSEType": "KMS"
+    },
+    "TableClass": "STANDARD",
+    "TableName": "owlbank-prod-bridgestops",
+    "Tags": [
+     {
+      "Key": "cost-center",
+      "Value": "cc-1234"
+     },
+     {
+      "Key": "data-classification",
+      "Value": "restricted"
+     },
+     {
+      "Key": "owner",
+      "Value": "voice-team"
+     },
+     {
+      "Key": "project",
+      "Value": "owlbank-blueprint"
+     },
+     {
+      "Key": "stage",
+      "Value": "prod"
+     }
+    ],
+    "TimeToLiveSpecification": {
+     "AttributeName": "expires_at",
+     "Enabled": true
+    }
+   },
+   "Type": "AWS::DynamoDB::Table",
+   "UpdateReplacePolicy": "Retain"
+  },
   "CallsTableD3962D26": {
    "DeletionPolicy": "Retain",
    "Properties": {
@@ -927,6 +986,37 @@
        },
        "Resource": "*",
        "Sid": "AllowBedrockLoggingRuleToEncryptedTopic"
+      },
+      {
+       "Action": [
+        "kms:Decrypt",
+        "kms:GenerateDataKey"
+       ],
+       "Condition": {
+        "ArnEquals": {
+         "aws:SourceArn": {
+          "Fn::Join": [
+           "",
+           [
+            "arn:",
+            {
+             "Ref": "AWS::Partition"
+            },
+            ":events:us-east-1:111111111111:rule/owlbank-prod-bridge-stops"
+           ]
+          ]
+         }
+        },
+        "StringEquals": {
+         "aws:SourceAccount": "111111111111"
+        }
+       },
+       "Effect": "Allow",
+       "Principal": {
+        "Service": "events.amazonaws.com"
+       },
+       "Resource": "*",
+       "Sid": "AllowBridgeStopRuleDeadLetter"
       }
      ],
      "Version": "2012-10-17"

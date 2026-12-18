@@ -3,7 +3,8 @@
 * :data:`TABLES` duplicates ``owlbank.store.SCHEMAS`` (and ``NUMERIC_KEYS``), and
   :data:`FAILOVER_TABLES` ``owlbank.store.FAILOVER_SCHEMAS``, on purpose, so the CDK app doesn't depend on the application package for its data
   model. ``tests/test_table_schemas.py`` imports ``owlbank.store`` and fails if
-  the two ever differ.
+  the two ever differ. :data:`BRIDGE_STOP_TABLES` has no store schema: its one writer and one
+  reader use boto3 directly.
 * :func:`gateway_level0_tool_names` and :func:`gateway_target_name` read
   ``owlbank.tools_contract`` at synth time, so the Gateway target and the bridge
   agree on the level-0 tool names with no copy to drift.
@@ -63,6 +64,13 @@ TABLES: dict[str, TableDef] = {
 #: index), and only the bridge and the poller get its name, the latter two only with ``modelFailover=on``.
 FAILOVER_TABLES: dict[str, TableDef] = {
     "modelstats": TableDef(pk="s", sk="sk", ttl=True),
+}
+#: The bridge's stop records (``bridge_stops``). Not in TABLES and not a ``Store`` table: only the
+#: ``bridge_stop_marker`` Lambda (``PutItem``) and the Fargate bridge task (``GetItem``) use it, through
+#: boto3 directly, and only they get its name. Kept equal to what that Lambda writes by
+#: ``tests/test_bridge_stops_infra.py``.
+BRIDGE_STOP_TABLES: dict[str, TableDef] = {
+    "bridgestops": TableDef(pk="task_id", ttl=True),
 }
 #: Key attributes stored as DynamoDB numbers; every other key is a string.
 NUMERIC_KEYS: frozenset[str] = frozenset({"seq", "sweep_due_at"})

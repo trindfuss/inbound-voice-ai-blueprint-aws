@@ -37,7 +37,7 @@ Diagram: [docs/diagrams/owlbank-architecture.md](docs/diagrams/owlbank-architect
 | `src/tac_bridge/` | The TAC bridge: `app.py` (FastAPI app with TAC's `/ws` and `/webhook` only), `bridge.py` (per-call loop), `agent_client.py` (the `AgentClient` interface), `agent_client_strands.py` (`StrandsAgentClient`, the Strands loop), `Dockerfile`, pinned `requirements.txt` |
 | `infra/` | AWS CDK app (Python, its own uv project): eight stacks (`OwlBankData`, `OwlBankNetwork`, `OwlBankAgent`, `OwlBankBridgeImage`, `OwlBankBridge`, `OwlBankCompute`, `OwlBankApi` and the optional `OwlBankAdmin`), cdk-nag; deploy helpers in `infra/scripts/` (`preflight.py`, `push_bridge_image.py`, `build_lambda_deps.py`, `resolve_models.py`). See [infra/README.md](infra/README.md) |
 | `flex-plugin/` | Optional Flex UI 2.x plugin, the context panel (screen pop). See [flex-plugin/README.md](flex-plugin/README.md) and [docs/add-flex.md](docs/add-flex.md) |
-| `scripts/` | Operator scripts: `seed.py`, `populate_secrets.py`, `check_secrets.py`, `twilio_setup.py`, `deploy_flex_plugin.py`, `assign_agent_skills.py`, `prompt_suite.py`, `check_resolver.py`, `hash_tool.py`, `masking.py`, `call_timeline.py`, `memory_history.py`, `web_activity.py` and `rehearse_human_leg.py`; the latency benchmark scripts are in `scripts/bench/` and their notes in [bench/README.md](bench/README.md). Mutating scripts default to `--dry-run`, except `deploy_flex_plugin.py`, which deploys unless you pass `--dry-run` |
+| `scripts/` | Operator scripts: `seed.py`, `populate_secrets.py`, `check_secrets.py`, `twilio_setup.py`, `deploy_flex_plugin.py`, `assign_agent_skills.py`, `prompt_suite.py`, `check_resolver.py`, `hash_tool.py`, `masking.py`, `call_timeline.py`, `memory_history.py`, `web_activity.py` and `rehearse_human_leg.py`; the latency and load benchmark scripts are in `scripts/bench/` and their notes in [bench/README.md](bench/README.md). Mutating scripts default to `--dry-run`, except `deploy_flex_plugin.py`, which deploys unless you pass `--dry-run` |
 | `data/` | Seed data: `fixtures.json` (fictional customers, 555-01xx numbers), `policy.json`, `prompt_catalog.json` (en-US, es-US), `faq.json` |
 | `tests/` | `unit/`, `property/` (Hypothesis), `component/` (signed fake webhooks, Conversation Relay simulator), `e2e/` (front door, bridge and tools wired in memory), `live/` (needs AWS, off by default) |
 | `docs/` | [solution guide](docs/solution-guide.md) (start here), [production guide](docs/production-guide.md), [runbook](docs/runbook.md) (find why a call failed from a CallSid, a time or a symptom), [adding Flex](docs/add-flex.md), diagrams |
@@ -472,7 +472,7 @@ The production guide lists what to settle before using the solution beyond a dem
 - [Runbook](docs/runbook.md): find why a call failed, from a CallSid, a time or a symptom.
 - [infra/README.md](infra/README.md): stacks, context keys, deploy and change procedures.
 - [Add Flex](docs/add-flex.md): hand escalations to human agents, with the context panel.
-- [Latency benchmarks](bench/README.md) and the [Flex plugin](flex-plugin/README.md).
+- [Latency and load benchmarks](bench/README.md) and the [Flex plugin](flex-plugin/README.md).
 
 ## License
 
